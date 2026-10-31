@@ -1,0 +1,49 @@
+id: R-01
+name: CRED_STUFFING_BURST
+version: 4
+status: active
+owner: risk-team
+threats: [AT1-2.1, AT1-1.3]
+desc: 撞库：分散 IP 但集中在同一 /24 段或同一设备上的多账号尝试
+
+when:
+  event: auth.login
+  filter: "payload.result == 'fail'"
+
+features:
+  - login_fail_accounts_ip24
+  - did_account_cnt_7d
+  - asn_type
+
+# 关键：不看"同 IP 失败次数"，看"同 /24 段涉及多少不同账号"——
+# 攻击者的分散策略反而把这个值抬高。
+expr: |
+  jgte(login_fail_accounts_ip24, 5)
+  and (jgte(did_account_cnt_7d, 3) or asn_type in ['idc', 'proxy'])
+
+priority: 100
+score: 75
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+# C-09：单一维度证据不得封号
+evidence_required: 2
+
+action:
+  - challenge: { type: slider_captcha, ttl: 300 }
+  - suspend_action: { action: auth.login, duration: 15m, scope: ip24 }
+  - alert: { channel: security_oncall, level: P2, dedup: 10m }
+
+tests:
+  - name: 分散撞库（20 账号同 /24，3 账号同设备）
+    kind: hit
+    given: { login_fail_accounts_ip24: 20, did_account_cnt_7d: 3, asn_type: broadband }
+    expect: REJECT
+  - name: 学校 NAT（5 账号同 /24，设备各不同，宽带）
+    kind: miss
+    given: { login_fail_accounts_ip24: 5, did_account_cnt_7d: 1, asn_type: broadband }
+    expect: PASS
+  - name: 边界（正好 5 账号 + 3 设备）
+    kind: boundary
+    given: { login_fail_accounts_ip24: 5, did_account_cnt_7d: 3, asn_type: broadband }
+    expect: REJECT

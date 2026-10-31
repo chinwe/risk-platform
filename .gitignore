@@ -1,0 +1,23 @@
+# 构建产物
+target/
+build/
+*.class
+*.jar
+!*/gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+
+# macOS
+.DS_Store
+
+# 本地覆盖
+*.local
+application-local.yml

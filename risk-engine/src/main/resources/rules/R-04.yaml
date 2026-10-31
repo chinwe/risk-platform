@@ -1,0 +1,44 @@
+id: R-04
+name: EXPORT_VOLUME_ANOMALY
+version: 1
+status: shadow
+owner: risk-team
+threats: [AT1-3.2]
+desc: 导出量异常（相对基线，不是绝对阈值）
+
+when:
+  event: video.export
+
+features:
+  - daily_export_minutes
+  - role_p99_export_minutes
+
+# 用相对基线而非绝对阈值：保安岗一天导出 30 分钟就异常，调查岗 300 分钟才异常。
+# 绝对阈值必然一边误杀一边漏放。
+expr: |
+  jgt(daily_export_minutes, max(120, role_p99_export_minutes * 3))
+
+priority: 70
+score: 55
+decision: REVIEW
+short_circuit: false
+category: VOLUME_RISK
+
+action:
+  - suspend_action: { action: video:export, duration: 24h }
+  - create_ticket: { type: SEC_EXPORT_ANOMALY, sla: 4h }
+  - notify: { target: tenant_admin }
+
+tests:
+  - name: 远超同角色基线
+    kind: hit
+    given: { daily_export_minutes: 400, role_p99_export_minutes: 100 }
+    expect: REVIEW
+  - name: 低于绝对下限
+    kind: miss
+    given: { daily_export_minutes: 100, role_p99_export_minutes: 10 }
+    expect: PASS
+  - name: 基线很低时由绝对下限保护
+    kind: boundary
+    given: { daily_export_minutes: 130, role_p99_export_minutes: 10 }
+    expect: REVIEW

@@ -1,0 +1,48 @@
+id: R-03
+name: ATO_NEW_DEVICE_GEO
+version: 3
+status: active
+owner: risk-team
+threats: [AT1-3.1, AT1-2.3]
+desc: 账号盗用：撞库成功后的首次登录（新设备 + 异地/代理）
+
+when:
+  event: auth.login
+  filter: "payload.result == 'success'"
+
+features:
+  - did_new_for_account
+  - geo_velocity_kmh
+  - asn_type
+  - account_age_hours
+
+# account_age_hours > 72 是必须的：新注册账号什么都是"新"的，
+# 不加这条会把全部新用户判成 ATO。
+expr: |
+  did_new_for_account == true
+  and (jgt(geo_velocity_kmh, 800) or asn_type in ['idc', 'proxy'])
+  and jgt(account_age_hours, 72)
+
+priority: 80
+score: 55
+decision: CHALLENGE
+short_circuit: false
+category: GEO_RISK
+
+action:
+  - challenge: { type: mfa, method: sms, ttl: 300 }
+  - notify: { target: user, template: new_device_login }
+
+tests:
+  - name: 新设备 + 瞬移
+    kind: hit
+    given: { did_new_for_account: true, geo_velocity_kmh: 1240, asn_type: broadband, account_age_hours: 2000 }
+    expect: CHALLENGE
+  - name: 新账号新设备
+    kind: miss
+    given: { did_new_for_account: true, geo_velocity_kmh: 1240, asn_type: broadband, account_age_hours: 10 }
+    expect: PASS
+  - name: 老设备异地
+    kind: boundary
+    given: { did_new_for_account: false, geo_velocity_kmh: 1240, asn_type: idc, account_age_hours: 2000 }
+    expect: PASS
