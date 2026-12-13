@@ -35,7 +35,8 @@ write_evidence() {
     "arch_check": "${GATE_ARCH:-pending}",
     "unit_race": "${GATE_RACE:-pending}",
     "live_http_surface": "${GATE_HTTP:-pending}",
-    "authz_probe_demo": "${GATE_PROBE:-pending}"
+    "authz_probe_demo": "${GATE_PROBE:-pending}",
+    "risk_replay_cli": "${GATE_REPLAY:-pending}"
   }
 }
 EOF
@@ -53,21 +54,22 @@ run_gate() {
   fi
 }
 
-echo "==> [1/5] go vet"
+echo "==> [1/6] go vet"
 run_gate "go_vet" go vet ./...
 GATE_VET="pass"
 
-echo "==> [2/5] arch_check"
+echo "==> [2/6] arch_check"
 run_gate "arch_check" bash "${ROOT_DIR}/scripts/arch_check.sh"
 GATE_ARCH="pass"
 
-echo "==> [3/5] go test -race"
+echo "==> [3/6] go test -race"
 run_gate "unit_race" go test -race -count=1 ./...
 GATE_RACE="pass"
 
-echo "==> [4/5] build & drive real risk-service HTTP surface"
+echo "==> [4/6] build & drive real risk-service HTTP surface"
 run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-service" ./cmd/risk-service
 run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/authz-probe" ./cmd/authz-probe
+run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-replay" ./cmd/risk-replay
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 "${ROOT_DIR}/bin/risk-service" -addr="127.0.0.1:${PORT}" -rules-dir="${ROOT_DIR}/configs/rules" >"${EVIDENCE_DIR}/risk-service.log" 2>&1 &
@@ -195,7 +197,7 @@ grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 GATE_HTTP="pass"
 
-echo "==> [5/5] drive real authz-probe --demo surface"
+echo "==> [5/6] drive real authz-probe --demo surface"
 set +e
 "${ROOT_DIR}/bin/authz-probe" --demo > "${EVIDENCE_DIR}/last_probe.md" 2>&1
 PROBE_CODE=$?
@@ -208,5 +210,93 @@ if [[ "$PROBE_CODE" -ne 1 ]]; then
 fi
 GATE_PROBE="pass"
 
+echo "==> [6/6] drive real risk-replay CLI surface"
+REPLAY_INPUT="${EVIDENCE_DIR}/replay_input.jsonl"
+cat > "$REPLAY_INPUT" <<'JSONL'
+{"decisionId":"snap-1","eventType":"auth.login","subject":{"type":"user","id":"u1","tenantId":"t_A"},"eventSnapshot":{"sid":"sid-1","payload":{"result":"fail"}},"featureSnapshot":{"login_fail_accounts_ip24":25,"did_account_cnt_7d":4,"asn_type":"idc"},"decidedAtMillis":1700000000000}
+{"decisionId":"snap-2","eventType":"auth.login","subject":{"type":"user","id":"u2","tenantId":"t_A"},"eventSnapshot":{"sid":"sid-2","payload":{"result":"fail"}},"featureSnapshot":{"login_fail_accounts_ip24":4,"did_account_cnt_7d":2,"asn_type":"broadband"},"decidedAtMillis":1700000001000}
+{"decisionId":"snap-3","eventType":"auth.login","subject":{"type":"user","id":"u3","tenantId":"t_A"},"eventSnapshot":{"sid":"sid-3","payload":{"result":"ok"}},"featureSnapshot":{"login_fail_accounts_ip24":0,"did_account_cnt_7d":1,"asn_type":"broadband"},"decidedAtMillis":1700000002000}
+JSONL
+
+CAND_DIR="${EVIDENCE_DIR}/candidate_rules"
+rm -rf "$CAND_DIR"
+mkdir -p "$CAND_DIR"
+cp "${ROOT_DIR}/configs/rules/"*.yaml "$CAND_DIR/"
+cat > "${CAND_DIR}/R-99-CANDIDATE.yaml" <<'YAML'
+id: R-99
+name: CANDIDATE_STRICT_LOGIN_REJECT
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-2.1]
+when:
+  event: auth.login
+  filter: "payload.result == 'fail'"
+features:
+  - login_fail_accounts_ip24
+  - did_account_cnt_7d
+expr: "jgte(login_fail_accounts_ip24, 2) and jgte(did_account_cnt_7d, 1)"
+priority: 95
+score: 80
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+action:
+  - suspend_action: { action: auth.login, duration: 15m, scope: ip24 }
+tests:
+  - name: hit
+    kind: hit
+    given: { login_fail_accounts_ip24: 4, did_account_cnt_7d: 2 }
+    expect: REJECT
+  - name: miss
+    kind: miss
+    given: { login_fail_accounts_ip24: 1, did_account_cnt_7d: 1 }
+    expect: PASS
+  - name: boundary
+    kind: boundary
+    given: { login_fail_accounts_ip24: 2, did_account_cnt_7d: 1 }
+    expect: REJECT
+YAML
+
+REPLAY_SAME_OUT="${EVIDENCE_DIR}/last_replay_same.json"
+set +e
+"${ROOT_DIR}/bin/risk-replay" --input "$REPLAY_INPUT" --baseline "${ROOT_DIR}/configs/rules" --candidate "${ROOT_DIR}/configs/rules" --format json > "$REPLAY_SAME_OUT"
+SAME_CODE=$?
+set -e
+if [[ "$SAME_CODE" -ne 0 ]]; then
+  FAILED_GATE="risk_replay_cli"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] risk-replay identical expected exit 0, got ${SAME_CODE}" >&2
+  exit 1
+fi
+run_gate "risk_replay_cli" python3 - "$REPLAY_SAME_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["changed"] == 0, f"expected changed=0, got {d}"
+assert d["gatePassed"] is True, f"expected gatePassed=true, got {d}"
+assert d["deterministic"] is True, f"expected deterministic=true, got {d}"
+PY
+
+REPLAY_STRICT_OUT="${EVIDENCE_DIR}/last_replay_strict.json"
+set +e
+"${ROOT_DIR}/bin/risk-replay" --input "$REPLAY_INPUT" --baseline "${ROOT_DIR}/configs/rules" --candidate "$CAND_DIR" --max-new-reject-rate 0.01 --format json > "$REPLAY_STRICT_OUT"
+STRICT_CODE=$?
+set -e
+if [[ "$STRICT_CODE" -ne 1 ]]; then
+  FAILED_GATE="risk_replay_cli"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] risk-replay stricter expected exit 1, got ${STRICT_CODE}" >&2
+  exit 1
+fi
+run_gate "risk_replay_cli" python3 - "$REPLAY_STRICT_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["gatePassed"] is False, f"expected gatePassed=false, got {d}"
+assert d["newRejectCount"] >= 1, f"expected newRejectCount>=1, got {d}"
+assert d["ifcr"] > 0, f"expected ifcr>0, got {d}"
+PY
+GATE_REPLAY="pass"
+
 write_evidence "pass"
-echo "[VERIFY_OK] all 5 gates passed; evidence saved to .verify/evidence.json"
+echo "[VERIFY_OK] all 6 gates passed; evidence saved to .verify/evidence.json"

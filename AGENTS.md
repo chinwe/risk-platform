@@ -10,7 +10,7 @@ Run the canonical verification lever before declaring any task done:
 make verify
 ```
 
-`scripts/verify.sh` runs five gates in order: `go vet`, `scripts/arch_check.sh`, `go test -race -count=1 ./...`, live HTTP surface verification against `bin/risk-service` (`/readyz`, `/v1/risk/evaluate`, `/v1/risk/replay`, `/metrics`), and live CLI verification against `bin/authz-probe --demo`. Evidence is written atomically to `.verify/evidence.json`.
+`scripts/verify.sh` runs six gates in order: `go vet`, `scripts/arch_check.sh`, `go test -race -count=1 ./...`, live HTTP surface verification against `bin/risk-service` (`/readyz`, `/v1/risk/evaluate`, `/v1/risk/replay`, `/metrics`), live CLI verification against `bin/authz-probe --demo`, and live batch replay CLI verification against `bin/risk-replay`. Evidence is written atomically to `.verify/evidence.json`.
 
 For iterative autonomous runs, use the outer loop:
 
@@ -30,6 +30,7 @@ Each iteration appends a JSONL entry to `.verify/loop-log.jsonl`.
 | Degrade ordering | `internal/service/decide.go` | Always check `Idempotency -> Degrade -> FeatureFetch -> RuleEngine` in that exact order. |
 | Rule gates | `internal/engine/compiler.go`, `configs/rules/*.yaml` | Startup is fail-fast; SIGHUP hot-reload is fail-safe (keeps previous `RuleSet` on gate error). |
 | Probe CLI | `cmd/authz-probe`, `internal/probe` | Exit code `0` pass, `1` HIGH/CRITICAL defect found, `2` execution/config error. |
+| Replay CLI | `cmd/risk-replay`, `internal/engine/batch_replay.go` | Exit code `0` gate pass & deterministic, `1` gate violation or non-determinism, `2` flag/I/O/JSONL/compile error. |
 
 ## Project-Local Verification Skill
 
