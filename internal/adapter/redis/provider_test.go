@@ -1,0 +1,344 @@
+package redis
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/chinwe/risk-platform/internal/degrade"
+	"github.com/chinwe/risk-platform/internal/service"
+)
+
+type mockRESPServer struct {
+	ln       net.Listener
+	password string
+	evalVal  atomic.Int64
+	evalCnt  atomic.Int64
+	authCnt  atomic.Int64
+	pingCnt  atomic.Int64
+
+	mu       sync.Mutex
+	lastKey  string
+	lastArgs []string
+	wg       sync.WaitGroup
+}
+
+func startMockRESPServer(t *testing.T, password string, evalVal int64) *mockRESPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock resp: %v", err)
+	}
+	s := &mockRESPServer{
+		ln:       ln,
+		password: password,
+	}
+	s.evalVal.Store(evalVal)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.wg.Add(1)
+			go func(c net.Conn) {
+				defer s.wg.Done()
+				defer c.Close()
+				s.handleConn(c)
+			}(conn)
+		}
+	}()
+	return s
+}
+
+func (s *mockRESPServer) Close() {
+	_ = s.ln.Close()
+	s.wg.Wait()
+}
+
+func (s *mockRESPServer) Addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *mockRESPServer) handleConn(c net.Conn) {
+	r := bufio.NewReader(c)
+	w := bufio.NewWriter(c)
+	authed := s.password == ""
+	for {
+		args, err := readRESPArray(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "AUTH":
+			s.authCnt.Add(1)
+			if len(args) < 2 || args[1] != s.password {
+				_, _ = w.WriteString("-ERR invalid password\r\n")
+			} else {
+				authed = true
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "PING":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else {
+				s.pingCnt.Add(1)
+				_, _ = w.WriteString("+PONG\r\n")
+			}
+		case "EVAL":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else {
+				s.evalCnt.Add(1)
+				s.mu.Lock()
+				if len(args) >= 4 {
+					s.lastKey = args[3]
+					s.lastArgs = append([]string(nil), args[4:]...)
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", s.evalVal.Load())
+			}
+		default:
+			_, _ = fmt.Fprintf(w, "-ERR unknown command %s\r\n", cmd)
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func readRESPArray(r *bufio.Reader) ([]string, error) {
+	line, err := readRESPLine(r)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("expected array header, got %q", line)
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := readRESPLine(r)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(hdr, "$") {
+			return nil, fmt.Errorf("expected bulk header, got %q", hdr)
+		}
+		sz, err := strconv.Atoi(hdr[1:])
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args = append(args, string(buf[:sz]))
+	}
+	return args, nil
+}
+
+func TestRESPClientAndFeatureProviderTCP(t *testing.T) {
+	srv := startMockRESPServer(t, "s3cr3t", 7)
+	defer srv.Close()
+
+	badClient := NewRESPClient(srv.Addr(), "wrong", 200*time.Millisecond)
+	if err := badClient.Ping(context.Background()); err == nil {
+		t.Fatalf("expected AUTH failure with wrong password")
+	}
+
+	client := NewRESPClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
+	if err := client.Ping(context.Background()); err != nil {
+		t.Fatalf("ping failed: %v", err)
+	}
+	if srv.pingCnt.Load() != 1 {
+		t.Fatalf("expected 1 ping, got %d", srv.pingCnt.Load())
+	}
+
+	now := time.Unix(1700000000, 0)
+	sm := degrade.NewStateMachine(degrade.StandardPolicy())
+	fp := NewFeatureProvider(Config{
+		Runner:        client,
+		Degrade:       sm,
+		SourceTimeout: 200 * time.Millisecond,
+		CacheTTL:      2 * time.Second,
+		NowFunc:       func() time.Time { return now },
+	})
+
+	req := service.DecideRequest{
+		TenantID:  "t_A",
+		SubjectID: "u_1",
+		EventType: "auth.login",
+		Features:  map[string]any{"asn_type": "idc"},
+	}
+	got, err := fp.Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first fetch failed: %v", err)
+	}
+	if got["login_fail_cnt_uid"] != int64(7) {
+		t.Fatalf("expected login_fail_cnt_uid=7, got %#v", got["login_fail_cnt_uid"])
+	}
+	if got["asn_type"] != "idc" {
+		t.Fatalf("expected caller override asn_type=idc, got %#v", got["asn_type"])
+	}
+	if srv.evalCnt.Load() != 1 {
+		t.Fatalf("expected 1 EVAL call, got %d", srv.evalCnt.Load())
+	}
+	srv.mu.Lock()
+	lastKey := srv.lastKey
+	lastArgs := append([]string(nil), srv.lastArgs...)
+	srv.mu.Unlock()
+	if lastKey != "risk:win:t_A:u_1:login_fail_cnt_uid" {
+		t.Fatalf("unexpected redis key %q", lastKey)
+	}
+	if len(lastArgs) != 4 || lastArgs[3] != "0" {
+		t.Fatalf("expected read-only incr=0 args, got %v", lastArgs)
+	}
+
+	reqOverride := service.DecideRequest{
+		TenantID:  "t_A",
+		SubjectID: "u_1",
+		EventType: "auth.login",
+		Features:  map[string]any{"login_fail_cnt_uid": 99},
+	}
+	gotCached, err := fp.Fetch(context.Background(), reqOverride)
+	if err != nil {
+		t.Fatalf("cached fetch failed: %v", err)
+	}
+	if srv.evalCnt.Load() != 1 {
+		t.Fatalf("expected L1 cache hit to skip Redis EVAL, got %d calls", srv.evalCnt.Load())
+	}
+	if gotCached["login_fail_cnt_uid"] != 99 {
+		t.Fatalf("expected caller feature override on cache hit, got %#v", gotCached["login_fail_cnt_uid"])
+	}
+
+	now = now.Add(3 * time.Second)
+	srv.evalVal.Store(11)
+	gotAfterTTL, err := fp.Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("post-TTL fetch failed: %v", err)
+	}
+	if srv.evalCnt.Load() != 2 || gotAfterTTL["login_fail_cnt_uid"] != int64(11) {
+		t.Fatalf("expected cache expiry refetch with value 11, evalCnt=%d got=%#v", srv.evalCnt.Load(), gotAfterTTL)
+	}
+
+	metrics := fp.PrometheusMetrics()
+	for _, want := range []string{
+		`risk_feature_fetch_total{source="redis",outcome="hit"} 2`,
+		`risk_feature_fetch_total{source="redis",outcome="cache_hit"} 1`,
+		`risk_feature_fetch_total{source="redis",outcome="error"} 0`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("missing %q in metrics:\n%s", want, metrics)
+		}
+	}
+	if sm.State() != degrade.StateNormal {
+		t.Fatalf("expected NORMAL state after healthy fetches, got %s", sm.State())
+	}
+}
+
+type scriptedRunner struct {
+	mu      sync.Mutex
+	results []error
+	idx     int
+}
+
+func (r *scriptedRunner) Ping(_ context.Context) error { return nil }
+
+func (r *scriptedRunner) EvalInt(_ context.Context, _ string, _ []string, _ ...any) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.idx >= len(r.results) {
+		return 0, errors.New("redis unavailable")
+	}
+	err := r.results[r.idx]
+	r.idx++
+	if err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func TestFeatureProviderDegradeFeedbackD1AndD2(t *testing.T) {
+	policy := degrade.Policy{
+		ErrorRateThreshold: 0.05,
+		P99ThresholdMs:     50,
+		EnterHoldMs:        1_000,
+		RecoverHoldMs:      2_000,
+		D1ToD2Ms:           3_000,
+		D2MaxMillis:        10_000,
+	}
+	sm := degrade.NewStateMachine(policy)
+	now := time.Unix(1700000000, 0)
+	runner := &scriptedRunner{
+		results: []error{
+			nil,
+			errors.New("timeout"),
+			errors.New("timeout"),
+			errors.New("timeout"),
+		},
+	}
+	fp := NewFeatureProvider(Config{
+		Runner:        runner,
+		Degrade:       sm,
+		SourceTimeout: 50 * time.Millisecond,
+		CacheTTL:      -1,
+		HealthWindow:  4,
+		NowFunc:       func() time.Time { return now },
+	})
+
+	req := service.DecideRequest{TenantID: "t_A", SubjectID: "u_deg", EventType: "agent.tool_call"}
+
+	if _, err := fp.Fetch(context.Background(), req); err != nil {
+		t.Fatalf("initial healthy fetch failed: %v", err)
+	}
+	if sm.State() != degrade.StateNormal {
+		t.Fatalf("expected NORMAL, got %s", sm.State())
+	}
+
+	if _, err := fp.Fetch(context.Background(), req); err == nil {
+		t.Fatalf("expected error on 2nd fetch")
+	}
+	if sm.State() != degrade.StateNormal {
+		t.Fatalf("expected NORMAL before EnterHoldMs elapses, got %s", sm.State())
+	}
+
+	now = now.Add(1500 * time.Millisecond)
+	if _, err := fp.Fetch(context.Background(), req); err == nil {
+		t.Fatalf("expected error on 3rd fetch")
+	}
+	if sm.State() != degrade.StateD1 {
+		t.Fatalf("expected D1 after error rate exceeded for EnterHoldMs, got %s", sm.State())
+	}
+
+	now = now.Add(3500 * time.Millisecond)
+	if _, err := fp.Fetch(context.Background(), req); err == nil {
+		t.Fatalf("expected error on 4th fetch")
+	}
+	if sm.State() != degrade.StateD2 {
+		t.Fatalf("expected D2 after D1ToD2Ms elapsed, got %s", sm.State())
+	}
+
+	metrics := fp.PrometheusMetrics()
+	if !strings.Contains(metrics, `risk_feature_fetch_total{source="redis",outcome="error"} 3`) {
+		t.Fatalf("expected 3 errors in metrics:\n%s", metrics)
+	}
+}

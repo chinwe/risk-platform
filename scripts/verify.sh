@@ -71,12 +71,16 @@ run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-service" ./cmd/ri
 run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/authz-probe" ./cmd/authz-probe
 run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-replay" ./cmd/risk-replay
 
+LIVE_AUDIT_JSONL="${EVIDENCE_DIR}/live_audit.jsonl"
+rm -f "$LIVE_AUDIT_JSONL"
+
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 "${ROOT_DIR}/bin/risk-service" \
   -addr="127.0.0.1:${PORT}" \
   -rules-dir="${ROOT_DIR}/configs/rules" \
   -ssf-hmac-secret="verify-ssf-secret" \
   -ssf-issuers="https://idp.example.com" \
+  -audit-jsonl="${LIVE_AUDIT_JSONL}" \
   >"${EVIDENCE_DIR}/risk-service.log" 2>&1 &
 SRV_PID=$!
 
@@ -253,6 +257,16 @@ grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_metrics.txt" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+m = re.search(r'^risk_audit_write_total\{outcome="written"\}\s+(\d+)$', text, re.MULTILINE)
+assert m is not None and int(m.group(1)) >= 1, f"expected risk_audit_write_total written >= 1 in:\n{text}"
+PY
+
+kill -TERM "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+SRV_PID=""
 GATE_HTTP="pass"
 
 echo "==> [5/6] drive real authz-probe --demo surface"
@@ -353,6 +367,25 @@ d = json.loads(open(sys.argv[1]).read())
 assert d["gatePassed"] is False, f"expected gatePassed=false, got {d}"
 assert d["newRejectCount"] >= 1, f"expected newRejectCount>=1, got {d}"
 assert d["ifcr"] > 0, f"expected ifcr>0, got {d}"
+PY
+
+REPLAY_LIVE_OUT="${EVIDENCE_DIR}/last_replay_live_audit.json"
+set +e
+"${ROOT_DIR}/bin/risk-replay" --input "$LIVE_AUDIT_JSONL" --baseline "${ROOT_DIR}/configs/rules" --candidate "${ROOT_DIR}/configs/rules" --format json > "$REPLAY_LIVE_OUT"
+LIVE_CODE=$?
+set -e
+if [[ "$LIVE_CODE" -ne 0 ]]; then
+  FAILED_GATE="risk_replay_cli"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] risk-replay live audit JSONL expected exit 0, got ${LIVE_CODE}" >&2
+  exit 1
+fi
+run_gate "risk_replay_cli" python3 - "$REPLAY_LIVE_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["total"] >= 4, f"expected total>=4 from live audit JSONL, got {d}"
+assert d["changed"] == 0, f"expected changed=0 from live audit JSONL, got {d}"
+assert d["deterministic"] is True, f"expected deterministic=true from live audit JSONL, got {d}"
 PY
 GATE_REPLAY="pass"
 
