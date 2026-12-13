@@ -1,4 +1,13 @@
-.PHONY: test build run demo docker
+.PHONY: verify loop arch test build run demo docker
+
+verify:
+	bash scripts/verify.sh
+
+loop:
+	bash scripts/loop.sh --max-iters 3 --goal "verify-green"
+
+arch:
+	bash scripts/arch_check.sh
 
 test:
 	go test -race -v ./...
