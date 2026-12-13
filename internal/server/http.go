@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/chinwe/risk-platform/internal/engine"
@@ -14,10 +15,12 @@ import (
 )
 
 type HTTPServer struct {
-	svc    *service.RiskDecideService
-	replay *engine.ReplayService
-	ssf    *ssf.Receiver
-	ready  atomic.Bool
+	svc            *service.RiskDecideService
+	replay         *engine.ReplayService
+	ssf            *ssf.Receiver
+	ready          atomic.Bool
+	metricsMu      sync.RWMutex
+	metricsSources []func() string
 }
 
 func NewHTTPServer(svc *service.RiskDecideService) *HTTPServer {
@@ -35,6 +38,15 @@ func (s *HTTPServer) SetReady(v bool) {
 
 func (s *HTTPServer) SetSSFReceiver(rx *ssf.Receiver) {
 	s.ssf = rx
+}
+
+func (s *HTTPServer) AddMetricsSource(fn func() string) {
+	if fn == nil {
+		return
+	}
+	s.metricsMu.Lock()
+	s.metricsSources = append(s.metricsSources, fn)
+	s.metricsMu.Unlock()
 }
 
 func (s *HTTPServer) Handler() http.Handler {
@@ -142,5 +154,14 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(s.svc.Engine().PrometheusMetrics()))
 	if s.ssf != nil {
 		_, _ = w.Write([]byte(s.ssf.PrometheusMetrics()))
+	}
+	s.metricsMu.RLock()
+	sources := make([]func() string, len(s.metricsSources))
+	copy(sources, s.metricsSources)
+	s.metricsMu.RUnlock()
+	for _, fn := range sources {
+		if text := fn(); text != "" {
+			_, _ = w.Write([]byte(text))
+		}
 	}
 }
