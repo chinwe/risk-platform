@@ -40,6 +40,7 @@ func NewSafeExpressions(jitter *StableJitter) (*SafeExpressions, error) {
 		cel.Variable("context", cel.MapType(cel.StringType, cel.DynType)),
 		cel.Variable("sid", cel.StringType),
 		cel.Variable("tenant", cel.StringType),
+		cel.Variable("tenant_tier", cel.StringType),
 
 		// Jittered threshold comparisons (4-arg form after TranslateDSL injection)
 		jitterFuncOpt("jgt", func(v, th float64) bool { return v > th }, jitter),

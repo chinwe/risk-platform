@@ -1,0 +1,46 @@
+id: R-01-PRO
+name: CRED_STUFFING_BURST_PRO_INSTALLER
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-2.1, AT1-1.3]
+desc: B-end PRO installer override for R-01 with higher multi-account thresholds and CHALLENGE effect
+overrides_rule: R-01
+scope:
+  tenant_tiers: [pro_installer]
+
+when:
+  event: auth.login
+  filter: "payload.result == 'fail'"
+
+features:
+  - login_fail_accounts_ip24
+  - did_account_cnt_7d
+  - asn_type
+
+expr: "jgte(login_fail_accounts_ip24, 15) and (jgte(did_account_cnt_7d, 10) or asn_type in ['idc', 'proxy'])"
+
+priority: 100
+score: 55
+decision: CHALLENGE
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: slider_captcha, ttl: 300, alternatives: [passkey, totp] }
+  - alert: { channel: security_oncall, level: P3, dedup: 15m }
+
+tests:
+  - name: pro_installer_burst_hit
+    kind: hit
+    given: { login_fail_accounts_ip24: 20, did_account_cnt_7d: 12, asn_type: broadband }
+    expect: CHALLENGE
+  - name: pro_installer_normal_multi_device_miss
+    kind: miss
+    given: { login_fail_accounts_ip24: 20, did_account_cnt_7d: 3, asn_type: broadband }
+    expect: PASS
+  - name: pro_installer_threshold_boundary
+    kind: boundary
+    given: { login_fail_accounts_ip24: 15, did_account_cnt_7d: 10, asn_type: broadband }
+    expect: CHALLENGE

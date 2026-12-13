@@ -27,13 +27,14 @@ func evalInputFromDecision(d model.Decision) EvalInput {
 	sid, _ := d.EventSnapshot["sid"].(string)
 
 	return EvalInput{
-		EventType: d.EventType,
-		Payload:   payload,
-		SID:       sid,
-		TenantID:  d.Subject.TenantID,
-		SubjectID: d.Subject.ID,
-		Features:  d.FeatureSnapshot,
-		NowMillis: d.DecidedAtMillis,
+		EventType:  d.EventType,
+		Payload:    payload,
+		SID:        sid,
+		TenantID:   d.Subject.TenantID,
+		TenantTier: d.Subject.TenantTier,
+		SubjectID:  d.Subject.ID,
+		Features:   d.FeatureSnapshot,
+		NowMillis:  d.DecidedAtMillis,
 	}
 }
 

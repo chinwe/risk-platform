@@ -46,6 +46,23 @@ func StrongestEffect(a, b Effect) Effect {
 	return b
 }
 
+type TenantTier string
+
+const (
+	TierConsumer     TenantTier = "consumer"
+	TierProInstaller TenantTier = "pro_installer"
+	TierEnterprise   TenantTier = "enterprise"
+)
+
+func (t TenantTier) Valid() bool {
+	switch t {
+	case TierConsumer, TierProInstaller, TierEnterprise:
+		return true
+	default:
+		return false
+	}
+}
+
 type RiskAction string
 
 const (
@@ -94,9 +111,10 @@ const (
 )
 
 type Subject struct {
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	TenantID string `json:"tenantId"`
+	Type       string     `json:"type"`
+	ID         string     `json:"id"`
+	TenantID   string     `json:"tenantId"`
+	TenantTier TenantTier `json:"tenantTier,omitempty"`
 }
 
 type Challenge struct {

@@ -79,18 +79,18 @@ var (
 		"hardware_key": true, "manual_review": true, "slider_captcha": true,
 	}
 	exprExtraVars = map[string]bool{
-		"payload": true, "context": true, "sid": true, "tenant": true,
+		"payload": true, "context": true, "sid": true, "tenant": true, "tenant_tier": true,
 		"__sid__": true, "__rule_id__": true, "__now__": true,
 	}
 	filterAllowedVars = map[string]bool{
-		"payload": true, "context": true,
+		"payload": true, "context": true, "tenant_tier": true,
 		"__sid__": true, "__rule_id__": true, "__now__": true,
 	}
 )
 
 type RuleCompiler struct {
 	sandbox     *SafeExpressions
-	zeroSandbox *SafeExpressions // zero-jitter sandbox for deterministic compile-time boundary tests
+	zeroSandbox *SafeExpressions
 }
 
 func NewRuleCompiler(sandbox *SafeExpressions) (*RuleCompiler, error) {
@@ -117,6 +117,63 @@ func (c *RuleCompiler) CompileAll(version string, specs []RuleSpec) (*RuleSet, e
 			continue
 		}
 		compiled = append(compiled, cr)
+	}
+	if len(allProblems) > 0 {
+		return nil, &RuleCompileError{Problems: allProblems}
+	}
+
+	byID := make(map[string]*CompiledRule, len(compiled))
+	for _, cr := range compiled {
+		byID[cr.Spec.ID] = cr
+	}
+	for _, cr := range compiled {
+		targetID := strings.TrimSpace(cr.Spec.OverridesRule)
+		if targetID == "" {
+			continue
+		}
+		target, ok := byID[targetID]
+		if !ok {
+			allProblems = append(allProblems, CompileProblem{
+				Code:   "E_OVERRIDE_TARGET_MISSING",
+				RuleID: cr.Spec.ID,
+				Detail: fmt.Sprintf("overrides_rule 目标规则 %q 不存在", targetID),
+			})
+			continue
+		}
+		if strings.TrimSpace(target.Spec.OverridesRule) != "" {
+			allProblems = append(allProblems, CompileProblem{
+				Code:   "E_OVERRIDE_TARGET_MISSING",
+				RuleID: cr.Spec.ID,
+				Detail: fmt.Sprintf("overrides_rule 目标规则 %q 本身是覆盖规则，禁止链式覆盖", targetID),
+			})
+			continue
+		}
+		if !target.Spec.Scope.IsGlobal() {
+			allProblems = append(allProblems, CompileProblem{
+				Code:   "E_OVERRIDE_TARGET_MISSING",
+				RuleID: cr.Spec.ID,
+				Detail: fmt.Sprintf("overrides_rule 目标规则 %q 必须为全局基线规则", targetID),
+			})
+			continue
+		}
+		if cr.Spec.When.Event != target.Spec.When.Event {
+			allProblems = append(allProblems, CompileProblem{
+				Code:   "E_OVERRIDE_EVENT_MISMATCH",
+				RuleID: cr.Spec.ID,
+				Detail: fmt.Sprintf("overrides_rule 事件类型 %q 与目标规则 %q (%q) 不一致", cr.Spec.When.Event, targetID, target.Spec.When.Event),
+			})
+		}
+		if target.Spec.ComplianceFloor {
+			weakened := cr.Spec.Decision.Strength() < target.Spec.Decision.Strength()
+			disabled := cr.Spec.Status == "suspended" || cr.Spec.Status == "deprecated" || cr.Spec.Status == "draft"
+			if weakened || disabled {
+				allProblems = append(allProblems, CompileProblem{
+					Code:   "E_COMPLIANCE_FLOOR_OVERRIDE",
+					RuleID: cr.Spec.ID,
+					Detail: fmt.Sprintf("目标规则 %q 为合规底线规则，禁止降级或停用覆盖", targetID),
+				})
+			}
+		}
 	}
 	if len(allProblems) > 0 {
 		return nil, &RuleCompileError{Problems: allProblems}
@@ -158,6 +215,25 @@ func (c *RuleCompiler) Compile(s RuleSpec) (*CompiledRule, error) {
 	}
 	if s.OnMissing != "" && s.OnMissing != "challenge" && s.OnMissing != "pass" {
 		p = append(p, CompileProblem{Code: "E_ON_MISSING_INVALID", RuleID: id, Detail: "on_missing 只能是 challenge/pass"})
+	}
+
+	for _, tier := range s.Scope.TenantTiers {
+		if !tier.Valid() {
+			p = append(p, CompileProblem{Code: "E_SCOPE_INVALID", RuleID: id, Detail: fmt.Sprintf("scope.tenant_tiers 包含非法层级 %q", tier)})
+		}
+	}
+	for _, tid := range s.Scope.TenantIDs {
+		if strings.TrimSpace(tid) == "" {
+			p = append(p, CompileProblem{Code: "E_SCOPE_INVALID", RuleID: id, Detail: "scope.tenant_ids 禁止包含空租户 ID"})
+		}
+	}
+	if strings.TrimSpace(s.OverridesRule) != "" {
+		if s.Scope.IsGlobal() {
+			p = append(p, CompileProblem{Code: "E_OVERRIDE_UNSCOPED", RuleID: id, Detail: "overrides_rule 必须声明非空 scope"})
+		}
+		if s.OverridesRule == s.ID {
+			p = append(p, CompileProblem{Code: "E_OVERRIDE_TARGET_MISSING", RuleID: id, Detail: "overrides_rule 禁止覆盖自身"})
+		}
 	}
 
 	if len(s.Threats) == 0 {
@@ -207,8 +283,12 @@ func (c *RuleCompiler) Compile(s RuleSpec) (*CompiledRule, error) {
 	if ce != nil && len(s.Tests) > 0 {
 		zce, zerr := c.zeroSandbox.Compile(s.Expr)
 		if zerr == nil {
+			var testTier model.TenantTier
+			if len(s.Scope.TenantTiers) > 0 {
+				testTier = s.Scope.TenantTiers[0]
+			}
 			for _, tc := range s.Tests {
-				vars := buildEvalVars(tc.Given, nil, nil, "compile-test", id, "t_test", 1700000000000)
+				vars := buildEvalVars(tc.Given, nil, nil, "compile-test", id, "t_test", testTier, 1700000000000)
 				matched, err := c.zeroSandbox.EvalBool(zce, vars)
 				if err != nil {
 					p = append(p, CompileProblem{Code: "E_TESTS_INSUFFICIENT", RuleID: id, Detail: fmt.Sprintf("用例 %q 执行报错: %v", tc.Name, err)})
