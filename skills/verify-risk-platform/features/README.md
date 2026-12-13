@@ -7,5 +7,6 @@ User-facing journeys verified against real compiled binaries:
 3. Post-login risk defense (`post-login-defense.md`): verifies live HTTP evaluation of `session.refresh` (`R-05`) and `oauth.consent` (`R-06`), unit evaluation of `R-05`~`R-08`, and fail-closed degradation classification for sensitive post-login actions.
 4. `authz-probe --demo` (`authz-probe.md`): verifies Go AST/Spring scanning and black-box detection of all 3 planted defects (IDOR, list leak, 403/404 existence leak) with 0 false positives on the 2 secure endpoints.
 5. `risk-replay` batch iFCR CLI (`batch-replay-cli.md`): verifies offline JSONL historical replay against baseline vs candidate rule directories, determinism checking, transition/iFCR metrics, and CI exit codes `0`/`1`/`2`.
+6. `POST /v1/signals/ssf` (`ssf-signals.md`): verifies RFC 8417/8935 HS256 SET ingestion, CAEP revocation routing, `jti` idempotency, tampered-signature rejection (`400` `authentication_failed`), and `risk_ssf_signals_total` Prometheus metrics.
 
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

@@ -2,16 +2,21 @@ package server
 
 import (
 	"encoding/json"
+	"io"
+	"mime"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
 type HTTPServer struct {
 	svc    *service.RiskDecideService
 	replay *engine.ReplayService
+	ssf    *ssf.Receiver
 	ready  atomic.Bool
 }
 
@@ -28,10 +33,15 @@ func (s *HTTPServer) SetReady(v bool) {
 	s.ready.Store(v)
 }
 
+func (s *HTTPServer) SetSSFReceiver(rx *ssf.Receiver) {
+	s.ssf = rx
+}
+
 func (s *HTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/risk/evaluate", s.handleEvaluate)
 	mux.HandleFunc("POST /v1/risk/replay", s.handleReplay)
+	mux.HandleFunc("POST /v1/signals/ssf", s.handleSSFSignal)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -76,6 +86,43 @@ func (s *HTTPServer) handleReplay(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
+func (s *HTTPServer) handleSSFSignal(w http.ResponseWriter, r *http.Request) {
+	if s.ssf == nil {
+		writeSSFError(w, http.StatusNotImplemented, ssf.DeliveryError{
+			Err:         "not_configured",
+			Description: "ssf receiver not enabled",
+		})
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/secevent+jwt" {
+		writeSSFError(w, http.StatusBadRequest, ssf.DeliveryError{
+			Err:         ssf.ErrInvalidRequest,
+			Description: "content-type must be application/secevent+jwt",
+		})
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	if err != nil {
+		writeSSFError(w, http.StatusBadRequest, ssf.DeliveryError{
+			Err:         ssf.ErrInvalidRequest,
+			Description: "failed to read SET body",
+		})
+		return
+	}
+	if _, derr := s.ssf.Ingest(r.Context(), strings.TrimSpace(string(raw)), 0); derr != nil {
+		writeSSFError(w, http.StatusBadRequest, *derr)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func writeSSFError(w http.ResponseWriter, status int, derr ssf.DeliveryError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(derr)
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -93,4 +140,7 @@ func (s *HTTPServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = w.Write([]byte(s.svc.Engine().PrometheusMetrics()))
+	if s.ssf != nil {
+		_, _ = w.Write([]byte(s.ssf.PrometheusMetrics()))
+	}
 }
