@@ -153,9 +153,45 @@ assert d["reasonCategory"] == "CREDENTIAL_RISK", f"unexpected category for R-06:
 assert d["degraded"] is False
 PY
 
+FB_DEFAULT_OUT="${EVIDENCE_DIR}/last_evaluate_fb_default.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-fb-default","idempotencyKey":"verify-idem-fb-default","subjectType":"user","subjectId":"u_verify","tenantId":"t_A","action":"session.refresh","eventType":"session.refresh","sid":"sid-verify-fb-default","features":{"session_ip_asn_changed":true,"session_ja4_changed":true}}' \
+  > "$FB_DEFAULT_OUT"
+
+python3 - "$FB_DEFAULT_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("score", "hits", "R-05", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "REJECT", f"expected REJECT for R-05 fallback default, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"unexpected category for R-05 fallback default: {d}"
+assert d["degraded"] is False
+PY
+
+FB_CHALLENGE_OUT="${EVIDENCE_DIR}/last_evaluate_fb_challenge.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-fb-challenge","idempotencyKey":"verify-idem-fb-challenge","subjectType":"user","subjectId":"u_verify","tenantId":"t_A","action":"auth.login","eventType":"auth.login","sid":"sid-verify-fb-challenge","payload":{"result":"fail"},"features":{"did_account_cnt_7d":4,"asn_type":"idc"}}' \
+  > "$FB_CHALLENGE_OUT"
+
+python3 - "$FB_CHALLENGE_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("score", "hits", "R-01", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "CHALLENGE", f"expected CHALLENGE for R-01 fallback challenge, got {d}"
+assert d["degraded"] is False
+assert "feature_fallback_challenge" in d["obligations"], f"missing obligation: {d}"
+assert d["challenge"]["type"] == "mfa" and d["challenge"]["method"] == "default", f"unexpected challenge: {d}"
+PY
+
 curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
-grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 GATE_HTTP="pass"
 

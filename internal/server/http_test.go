@@ -137,3 +137,107 @@ func TestHTTPContractEvaluateReplayMetricsAndProbes(t *testing.T) {
 		t.Fatalf("expected R-01 hit counter == 2 (evaluate + replay), got:\n%s", mBuf.String())
 	}
 }
+
+func TestHTTPFallbackDefaultChallengeAndMetrics(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	defaultReq := `{
+		"requestId": "req-fb-default",
+		"subjectType": "user",
+		"subjectId": "u_fb",
+		"tenantId": "t_A",
+		"action": "session.refresh",
+		"eventType": "session.refresh",
+		"sid": "sid-fb-default",
+		"features": {
+			"session_ip_asn_changed": true,
+			"session_ja4_changed": true
+		}
+	}`
+	respDefault, err := http.Post(ts.URL+"/v1/risk/evaluate", "application/json", strings.NewReader(defaultReq))
+	if err != nil {
+		t.Fatalf("POST R-05 fallback default: %v", err)
+	}
+	defer respDefault.Body.Close()
+	var defBuf bytes.Buffer
+	_, _ = defBuf.ReadFrom(respDefault.Body)
+	for _, forbidden := range []string{"score", "hits", "R-05", "featureSnapshot"} {
+		if strings.Contains(defBuf.String(), forbidden) {
+			t.Fatalf("R-05 fallback wire leaked %q: %s", forbidden, defBuf.String())
+		}
+	}
+	var defView struct {
+		Effect         string `json:"effect"`
+		ReasonCategory string `json:"reasonCategory"`
+		Degraded       bool   `json:"degraded"`
+	}
+	if err := json.Unmarshal(defBuf.Bytes(), &defView); err != nil {
+		t.Fatalf("decode R-05 fallback view: %v", err)
+	}
+	if defView.Effect != "REJECT" || defView.ReasonCategory != "CREDENTIAL_RISK" || defView.Degraded {
+		t.Fatalf("expected REJECT/CREDENTIAL_RISK on omitted dbsc_bound, got %+v", defView)
+	}
+
+	challengeReq := `{
+		"requestId": "req-fb-challenge",
+		"subjectType": "user",
+		"subjectId": "u_fb",
+		"tenantId": "t_A",
+		"action": "auth.login",
+		"eventType": "auth.login",
+		"sid": "sid-fb-challenge",
+		"payload": {"result": "fail"},
+		"features": {
+			"did_account_cnt_7d": 4,
+			"asn_type": "idc"
+		}
+	}`
+	respCh, err := http.Post(ts.URL+"/v1/risk/evaluate", "application/json", strings.NewReader(challengeReq))
+	if err != nil {
+		t.Fatalf("POST R-01 fallback challenge: %v", err)
+	}
+	defer respCh.Body.Close()
+	var chBuf bytes.Buffer
+	_, _ = chBuf.ReadFrom(respCh.Body)
+	for _, forbidden := range []string{"score", "hits", "R-01", "featureSnapshot"} {
+		if strings.Contains(chBuf.String(), forbidden) {
+			t.Fatalf("R-01 fallback wire leaked %q: %s", forbidden, chBuf.String())
+		}
+	}
+	var chView struct {
+		Effect      string   `json:"effect"`
+		Obligations []string `json:"obligations"`
+		Degraded    bool     `json:"degraded"`
+		Challenge   *struct {
+			Type   string `json:"type"`
+			Method string `json:"method"`
+		} `json:"challenge"`
+	}
+	if err := json.Unmarshal(chBuf.Bytes(), &chView); err != nil {
+		t.Fatalf("decode R-01 fallback view: %v", err)
+	}
+	if chView.Effect != "CHALLENGE" || chView.Degraded {
+		t.Fatalf("expected non-degraded CHALLENGE on omitted login_fail_accounts_ip24, got %+v", chView)
+	}
+	if chView.Challenge == nil || chView.Challenge.Type != "mfa" || chView.Challenge.Method != "default" {
+		t.Fatalf("expected default mfa challenge, got %+v", chView.Challenge)
+	}
+	if len(chView.Obligations) != 1 || chView.Obligations[0] != "feature_fallback_challenge" {
+		t.Fatalf("expected feature_fallback_challenge obligation, got %v", chView.Obligations)
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	var mBuf bytes.Buffer
+	_, _ = mBuf.ReadFrom(mResp.Body)
+	if !strings.Contains(mBuf.String(), `risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1`) {
+		t.Fatalf("expected R-01 fallback metric == 1, got:\n%s", mBuf.String())
+	}
+	if !strings.Contains(mBuf.String(), `risk_rule_eval_total{rule_id="R-05",outcome="hit"} 1`) {
+		t.Fatalf("expected R-05 hit metric == 1, got:\n%s", mBuf.String())
+	}
+}

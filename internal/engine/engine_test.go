@@ -2,6 +2,7 @@ package engine
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chinwe/risk-platform/internal/model"
@@ -243,6 +244,18 @@ func TestCompilerGatesAndSandboxEscapes(t *testing.T) {
 			s.Action = []map[string]any{{"alert": map[string]any{"channel": "ops", "dedup": "5m"}}}
 		}, "E_ACTION_ONLY_ALERT"},
 		{"active_missing_tests", func(s *RuleSpec) { s.Status = "active"; s.Tests = nil }, "E_TESTS_INSUFFICIENT"},
+		{"face_no_alternatives", func(s *RuleSpec) {
+			s.Action = []map[string]any{{"challenge": map[string]any{"type": "face", "ttl": 300}}}
+		}, "E_COMPLIANCE_FACE_SOLE_METHOD"},
+		{"liveness_empty_alternatives", func(s *RuleSpec) {
+			s.Action = []map[string]any{{"challenge": map[string]any{"type": "liveness", "ttl": 300, "alternatives": []string{}}}}
+		}, "E_COMPLIANCE_FACE_SOLE_METHOD"},
+		{"face_only_biometric_alternatives", func(s *RuleSpec) {
+			s.Action = []map[string]any{{"challenge": map[string]any{"type": "biometric_face", "ttl": 300, "alternatives": []any{"voiceprint", "fingerprint"}}}}
+		}, "E_COMPLIANCE_FACE_SOLE_METHOD"},
+		{"face_recognition_no_alternatives", func(s *RuleSpec) {
+			s.Action = []map[string]any{{"challenge": map[string]any{"type": "face_recognition", "ttl": 300}}}
+		}, "E_COMPLIANCE_FACE_SOLE_METHOD"},
 	}
 
 	for _, tc := range cases {
@@ -260,6 +273,19 @@ func TestCompilerGatesAndSandboxEscapes(t *testing.T) {
 		})
 	}
 
+	for _, alts := range []any{
+		[]string{"passkey", "manual_review"},
+		[]any{"TOTP"},
+	} {
+		s := base()
+		s.Action = []map[string]any{
+			{"challenge": map[string]any{"type": "face", "ttl": 300, "alternatives": alts}},
+		}
+		if _, err := compiler.Compile(s); err != nil {
+			t.Fatalf("expected face challenge with non-biometric alternatives %v to compile, got: %v", alts, err)
+		}
+	}
+
 	escapes := []string{
 		"new java.io.File('/etc/passwd')",
 		"Class.forName('java.lang.Runtime')",
@@ -275,6 +301,168 @@ func TestCompilerGatesAndSandboxEscapes(t *testing.T) {
 			t.Fatalf("escape payload was not blocked: %s", payload)
 		}
 	}
+}
+
+func TestFeatureFallbackSemantics(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-13", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	t.Run("fallback_default_dbsc_bound_omitted_hits_R05", func(t *testing.T) {
+		res := eng.Evaluate(EvalInput{
+			EventType: "session.refresh",
+			SID:       "sid_fb_default",
+			TenantID:  "t_A",
+			SubjectID: "u_fb",
+			Features: map[string]any{
+				"session_ip_asn_changed": true,
+				"session_ja4_changed":    true,
+			},
+			NowMillis: 1700000000000,
+		})
+		if res.Effect != model.EffectReject || len(res.Hits) != 1 || res.Hits[0].RuleID != "R-05" {
+			t.Fatalf("expected R-05 REJECT via FallbackDefault, got %+v", res)
+		}
+		if len(res.Skips) != 0 {
+			t.Fatalf("expected zero skips, got %+v", res.Skips)
+		}
+		if eng.FallbackCount("R-05") != 0 {
+			t.Fatalf("expected R-05 FallbackCount == 0, got %d", eng.FallbackCount("R-05"))
+		}
+	})
+
+	t.Run("fallback_challenge_login_fail_accounts_ip24_omitted", func(t *testing.T) {
+		res := eng.Evaluate(EvalInput{
+			EventType: "auth.login",
+			Payload:   map[string]any{"result": "fail"},
+			SID:       "sid_fb_challenge",
+			TenantID:  "t_A",
+			SubjectID: "u_fb",
+			Features: map[string]any{
+				"did_account_cnt_7d": 4,
+				"asn_type":           "idc",
+			},
+			NowMillis: 1700000000000,
+		})
+		if res.Effect != model.EffectChallenge {
+			t.Fatalf("expected CHALLENGE, got %s (res=%+v)", res.Effect, res)
+		}
+		if len(res.Obligations) != 1 || res.Obligations[0] != "feature_fallback_challenge" {
+			t.Fatalf("expected feature_fallback_challenge obligation, got %v", res.Obligations)
+		}
+		if eng.FallbackCount("R-01") != 1 {
+			t.Fatalf("expected R-01 FallbackCount == 1, got %d", eng.FallbackCount("R-01"))
+		}
+		foundSkip := false
+		for _, sk := range res.Skips {
+			if strings.HasPrefix(sk.Reason, "expr_circuit") {
+				t.Fatalf("unexpected expr_circuit skip: %+v", sk)
+			}
+			if sk.RuleID == "R-01" && sk.Reason == "feature_missing_challenge" {
+				foundSkip = true
+			}
+		}
+		if !foundSkip {
+			t.Fatalf("expected R-01 feature_missing_challenge skip, got %+v", res.Skips)
+		}
+		metrics := eng.PrometheusMetrics()
+		if !strings.Contains(metrics, `risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1`) {
+			t.Fatalf("expected fallback metric for R-01, got:\n%s", metrics)
+		}
+	})
+
+	t.Run("fallback_pass_and_rule_override_challenge", func(t *testing.T) {
+		customSpecs := []RuleSpec{
+			{
+				ID:        "R-PASS",
+				Name:      "PASS_ON_MISSING",
+				Version:   1,
+				Status:    "gray",
+				Threats:   []string{"AT1-3.2"},
+				When:      WhenSpec{Event: "custom.pass"},
+				Features:  []string{"sms_send_cnt_phone"},
+				Expr:      "jgte(sms_send_cnt_phone, 5)",
+				Priority:  50,
+				Score:     30,
+				Decision:  model.EffectChallenge,
+				Category:  model.ReasonVolumeRisk,
+				OnMissing: "pass",
+			},
+			{
+				ID:        "R-OVR",
+				Name:      "OVERRIDE_TO_CHALLENGE",
+				Version:   1,
+				Status:    "gray",
+				Threats:   []string{"AT1-3.2"},
+				When:      WhenSpec{Event: "custom.override"},
+				Features:  []string{"sms_send_cnt_phone"},
+				Expr:      "jgte(sms_send_cnt_phone, 5)",
+				Priority:  50,
+				Score:     30,
+				Decision:  model.EffectChallenge,
+				Category:  model.ReasonVolumeRisk,
+				OnMissing: "challenge",
+			},
+		}
+		customRS, err := compiler.CompileAll("v-custom", customSpecs)
+		if err != nil {
+			t.Fatalf("CompileAll custom: %v", err)
+		}
+		customEng := NewRuleEngine(customRS, sandbox, nil)
+
+		passRes := customEng.Evaluate(EvalInput{
+			EventType: "custom.pass",
+			SID:       "sid_pass",
+			TenantID:  "t_A",
+			SubjectID: "u_1",
+			Features:  map[string]any{},
+			NowMillis: 1700000000000,
+		})
+		if passRes.Effect != model.EffectPass {
+			t.Fatalf("expected PASS, got %+v", passRes)
+		}
+		if len(passRes.Skips) != 1 || passRes.Skips[0].RuleID != "R-PASS" || passRes.Skips[0].Reason != "feature_missing_pass" {
+			t.Fatalf("expected R-PASS feature_missing_pass skip, got %+v", passRes.Skips)
+		}
+		if customEng.FallbackCount("R-PASS") != 0 {
+			t.Fatalf("expected R-PASS FallbackCount == 0, got %d", customEng.FallbackCount("R-PASS"))
+		}
+
+		ovrRes := customEng.Evaluate(EvalInput{
+			EventType: "custom.override",
+			SID:       "sid_ovr",
+			TenantID:  "t_A",
+			SubjectID: "u_1",
+			Features:  map[string]any{},
+			NowMillis: 1700000000000,
+		})
+		if ovrRes.Effect != model.EffectChallenge {
+			t.Fatalf("expected CHALLENGE from rule-level on_missing override, got %+v", ovrRes)
+		}
+		if len(ovrRes.Obligations) != 1 || ovrRes.Obligations[0] != "feature_fallback_challenge" {
+			t.Fatalf("expected feature_fallback_challenge obligation, got %v", ovrRes.Obligations)
+		}
+		if len(ovrRes.Skips) != 1 || ovrRes.Skips[0].RuleID != "R-OVR" || ovrRes.Skips[0].Reason != "feature_missing_challenge" {
+			t.Fatalf("expected R-OVR feature_missing_challenge skip, got %+v", ovrRes.Skips)
+		}
+		if customEng.FallbackCount("R-OVR") != 1 {
+			t.Fatalf("expected R-OVR FallbackCount == 1, got %d", customEng.FallbackCount("R-OVR"))
+		}
+	})
 }
 
 func TestStableJitterDeterministicAndJavaParity(t *testing.T) {

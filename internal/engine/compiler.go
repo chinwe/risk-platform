@@ -71,6 +71,13 @@ var (
 		"force_logout": true, "require_mfa": true, "rate_limit": true,
 		"block_ip": true, "quarantine_device": true, "require_approval": true,
 	}
+	faceChallengeTypes = map[string]bool{
+		"face": true, "liveness": true, "biometric_face": true, "face_recognition": true,
+	}
+	nonBiometricAlternatives = map[string]bool{
+		"passkey": true, "totp": true, "sms_otp": true, "email_otp": true,
+		"hardware_key": true, "manual_review": true, "slider_captcha": true,
+	}
 	exprExtraVars = map[string]bool{
 		"payload": true, "context": true, "sid": true, "tenant": true,
 		"__sid__": true, "__rule_id__": true, "__now__": true,
@@ -115,7 +122,6 @@ func (c *RuleCompiler) CompileAll(version string, specs []RuleSpec) (*RuleSet, e
 		return nil, &RuleCompileError{Problems: allProblems}
 	}
 
-	// Deterministic priority DESC, then ID ASC
 	sort.Slice(compiled, func(i, j int) bool {
 		if compiled[i].Spec.Priority != compiled[j].Spec.Priority {
 			return compiled[i].Spec.Priority > compiled[j].Spec.Priority
@@ -154,7 +160,6 @@ func (c *RuleCompiler) Compile(s RuleSpec) (*CompiledRule, error) {
 		p = append(p, CompileProblem{Code: "E_ON_MISSING_INVALID", RuleID: id, Detail: "on_missing 只能是 challenge/pass"})
 	}
 
-	// ② 语义门禁
 	if len(s.Threats) == 0 {
 		p = append(p, CompileProblem{Code: "E_THREAT_EMPTY", RuleID: id, Detail: "必须引用至少一个威胁编号"})
 	}
@@ -181,14 +186,12 @@ func (c *RuleCompiler) Compile(s RuleSpec) (*CompiledRule, error) {
 
 	c.gateActions(s, id, &p)
 
-	// ③ 静态门禁 + ④ AST 校验
 	ce := c.gateExpr(s.Expr, "expr", id, &p, allowedVars, true)
 	var cf *CompiledExpr
 	if strings.TrimSpace(s.When.Filter) != "" {
 		cf = c.gateExpr(s.When.Filter, "when.filter", id, &p, filterAllowedVars, false)
 	}
 
-	// ⑥ 单测覆盖 + 实跑校验（使用零抖动沙箱确保边界用例确定性）
 	if s.Active() {
 		kinds := map[string]bool{}
 		for _, tc := range s.Tests {
@@ -256,6 +259,16 @@ func (c *RuleCompiler) gateActions(s RuleSpec, id string, p *[]CompileProblem) {
 				if cfg == nil || cfg["ttl"] == nil {
 					*p = append(*p, CompileProblem{Code: "E_ACTION_NO_TTL", RuleID: id, Detail: "challenge 必须配置 ttl"})
 				}
+				if cfg != nil {
+					cType := strings.ToLower(strings.TrimSpace(fmt.Sprint(cfg["type"])))
+					if faceChallengeTypes[cType] && !hasNonBiometricAlternative(cfg["alternatives"]) {
+						*p = append(*p, CompileProblem{
+							Code:   "E_COMPLIANCE_FACE_SOLE_METHOD",
+							RuleID: id,
+							Detail: "人脸/活体核验不得作为唯一验证方式，alternatives 必须包含至少一种非生物替代方式",
+						})
+					}
+				}
 			case "suspend_action", "freeze_account", "block_ip", "rate_limit":
 				if cfg == nil || (cfg["duration"] == nil && cfg["ttl"] == nil) {
 					*p = append(*p, CompileProblem{Code: "E_ACTION_NO_EXPIRY", RuleID: id, Detail: k + " 必须配置 duration/ttl 过期时间"})
@@ -266,6 +279,27 @@ func (c *RuleCompiler) gateActions(s RuleSpec, id string, p *[]CompileProblem) {
 	if s.Decision == model.EffectReject && onlyAlert {
 		*p = append(*p, CompileProblem{Code: "E_ACTION_ONLY_ALERT", RuleID: id, Detail: "decision=REJECT 不能只有 alert/notify 动作"})
 	}
+}
+
+func hasNonBiometricAlternative(raw any) bool {
+	switch list := raw.(type) {
+	case []string:
+		for _, item := range list {
+			if nonBiometricAlternatives[strings.ToLower(strings.TrimSpace(item))] {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if item == nil {
+				continue
+			}
+			if nonBiometricAlternatives[strings.ToLower(strings.TrimSpace(fmt.Sprint(item)))] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *RuleCompiler) gateExpr(raw, field, id string, p *[]CompileProblem, allowedVars map[string]bool, checkJitter bool) *CompiledExpr {
@@ -306,7 +340,6 @@ func (c *RuleCompiler) gateExpr(raw, field, id string, p *[]CompileProblem, allo
 		return nil
 	}
 
-	// AST traversal: enforce undeclared variables + jitter bypass on numeric features
 	nativeAST := compiled.AST.NativeRep().Expr()
 	ast.PreOrderVisit(nativeAST, ast.NewExprVisitor(func(e ast.Expr) {
 		switch e.Kind() {

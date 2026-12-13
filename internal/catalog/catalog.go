@@ -16,6 +16,14 @@ const (
 	TypeBool   Type = "BOOL"
 )
 
+type FallbackPolicy string
+
+const (
+	FallbackPass      FallbackPolicy = "pass"
+	FallbackChallenge FallbackPolicy = "challenge"
+	FallbackDefault   FallbackPolicy = "default_value"
+)
+
 type Feature struct {
 	Key            string
 	Definition     string
@@ -24,18 +32,27 @@ type Feature struct {
 	MinDenominator int
 	Type           Type
 	Status         Status
+	FallbackPolicy FallbackPolicy
+	FallbackValue  any
+}
+
+func (f Feature) EffectiveFallback() FallbackPolicy {
+	if f.FallbackPolicy == "" {
+		return FallbackPass
+	}
+	return f.FallbackPolicy
 }
 
 var featureRegistry = map[string]Feature{
 	"login_fail_cnt_uid":        {Key: "login_fail_cnt_uid", Definition: "同账号登录失败次数", ImplType: "redis_bucket_hash", Window: "5m", Type: TypeNumber, Status: StatusActive},
 	"login_fail_cnt_ip":         {Key: "login_fail_cnt_ip", Definition: "同 IP 登录失败次数", ImplType: "redis_bucket_hash", Window: "5m", Type: TypeNumber, Status: StatusActive},
-	"login_fail_accounts_ip24":  {Key: "login_fail_accounts_ip24", Definition: "同 /24 段涉及的不同账号数", ImplType: "redis_hll", Window: "1h", MinDenominator: 5, Type: TypeNumber, Status: StatusActive},
+	"login_fail_accounts_ip24":  {Key: "login_fail_accounts_ip24", Definition: "同 /24 段涉及的不同账号数", ImplType: "redis_hll", Window: "1h", MinDenominator: 5, Type: TypeNumber, Status: StatusActive, FallbackPolicy: FallbackChallenge},
 	"login_success_after_fails": {Key: "login_success_after_fails", Definition: "多次失败后突然成功", ImplType: "redis_hash", Window: "1h", Type: TypeBool, Status: StatusActive},
 	"pwd_fail_success_ratio":    {Key: "pwd_fail_success_ratio", Definition: "失败/成功比", ImplType: "derived", Window: "1h", MinDenominator: 20, Type: TypeNumber, Status: StatusActive},
 	"account_age_hours":         {Key: "account_age_hours", Definition: "账号注册时长（小时）", ImplType: "mysql_cached", Window: "lifetime", Type: TypeNumber, Status: StatusActive},
 	"did_account_cnt_7d":        {Key: "did_account_cnt_7d", Definition: "同一设备关联的账号数", ImplType: "ch_mv", Window: "7d", Type: TypeNumber, Status: StatusActive},
 	"did_new_for_account":       {Key: "did_new_for_account", Definition: "该设备对该账号是否首次", ImplType: "redis_set", Window: "30d", Type: TypeBool, Status: StatusActive},
-	"geo_velocity_kmh":          {Key: "geo_velocity_kmh", Definition: "上次登录到本次的位移速度", ImplType: "redis_hash", Window: "lifetime", Type: TypeNumber, Status: StatusActive},
+	"geo_velocity_kmh":          {Key: "geo_velocity_kmh", Definition: "上次登录到本次的位移速度", ImplType: "redis_hash", Window: "lifetime", Type: TypeNumber, Status: StatusActive, FallbackPolicy: FallbackChallenge},
 	"asn_type":                  {Key: "asn_type", Definition: "宽带/移动/IDC/代理", ImplType: "local_asn_db", Window: "lifetime", Type: TypeString, Status: StatusActive},
 	"ip24_tenant_cnt_24h":       {Key: "ip24_tenant_cnt_24h", Definition: "同 /24 段涉及的租户数", ImplType: "ch_mv", Window: "24h", MinDenominator: 3, Type: TypeNumber, Status: StatusActive},
 	"mfa_fail_cnt_uid":          {Key: "mfa_fail_cnt_uid", Definition: "MFA 连续失败次数", ImplType: "redis_bucket_hash", Window: "10m", Type: TypeNumber, Status: StatusActive},
@@ -49,7 +66,7 @@ var featureRegistry = map[string]Feature{
 
 	"ticket_issue_cnt_uid":    {Key: "ticket_issue_cnt_uid", Definition: "票据签发次数", ImplType: "redis_bucket_hash", Window: "1h", Type: TypeNumber, Status: StatusActive},
 	"distinct_channel_uid":    {Key: "distinct_channel_uid", Definition: "同用户访问的不同通道数", ImplType: "redis_hll", Window: "1h", Type: TypeNumber, Status: StatusActive},
-	"daily_export_minutes":    {Key: "daily_export_minutes", Definition: "当日导出总时长（分钟）", ImplType: "ch_mv", Window: "24h", Type: TypeNumber, Status: StatusActive},
+	"daily_export_minutes":    {Key: "daily_export_minutes", Definition: "当日导出总时长（分钟）", ImplType: "ch_mv", Window: "24h", Type: TypeNumber, Status: StatusActive, FallbackPolicy: FallbackChallenge},
 	"role_p99_export_minutes": {Key: "role_p99_export_minutes", Definition: "同角色导出时长 P99 基线", ImplType: "ch_mv", Window: "30d", MinDenominator: 20, Type: TypeNumber, Status: StatusActive},
 	"share_create_cnt_uid":    {Key: "share_create_cnt_uid", Definition: "分享创建数", ImplType: "redis_bucket_hash", Window: "24h", Type: TypeNumber, Status: StatusActive},
 	"share_access_ip_spread":  {Key: "share_access_ip_spread", Definition: "单分享链接访问的 /16 离散度", ImplType: "redis_hll", Window: "lifetime", MinDenominator: 10, Type: TypeNumber, Status: StatusActive},
@@ -63,11 +80,11 @@ var featureRegistry = map[string]Feature{
 	"deny_tenant_spread_uid":       {Key: "deny_tenant_spread_uid", Definition: "被拒资源涉及的不同租户数", ImplType: "redis_set", Window: "5m", Type: TypeNumber, Status: StatusActive},
 	"degraded_play_cnt_uid":        {Key: "degraded_play_cnt_uid", Definition: "降级期播放次数", ImplType: "redis_bucket_hash", Window: "1h", Type: TypeNumber, Status: StatusActive},
 
-	"dbsc_bound":              {Key: "dbsc_bound", Definition: "会话是否绑定 DBSC", ImplType: "browser_dbsc", Window: "session", Type: TypeBool, Status: StatusActive},
-	"dpop_bound":              {Key: "dpop_bound", Definition: "请求令牌是否绑定 DPoP", ImplType: "oauth_dpop", Window: "request", Type: TypeBool, Status: StatusActive},
+	"dbsc_bound":              {Key: "dbsc_bound", Definition: "会话是否绑定 DBSC", ImplType: "browser_dbsc", Window: "session", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"dpop_bound":              {Key: "dpop_bound", Definition: "请求令牌是否绑定 DPoP", ImplType: "oauth_dpop", Window: "request", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 	"session_ip_asn_changed":  {Key: "session_ip_asn_changed", Definition: "会话期间 IP/ASN 是否发生切换", ImplType: "redis_hash", Window: "session", Type: TypeBool, Status: StatusActive},
 	"session_ja4_changed":     {Key: "session_ja4_changed", Definition: "会话期间 JA4 指纹是否发生变化", ImplType: "edge_ja4", Window: "session", Type: TypeBool, Status: StatusActive},
-	"oauth_app_verified":      {Key: "oauth_app_verified", Definition: "OAuth 应用是否经过平台认证", ImplType: "oauth_registry", Window: "lifetime", Type: TypeBool, Status: StatusActive},
+	"oauth_app_verified":      {Key: "oauth_app_verified", Definition: "OAuth 应用是否经过平台认证", ImplType: "oauth_registry", Window: "lifetime", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 	"oauth_high_priv_scope":   {Key: "oauth_high_priv_scope", Definition: "OAuth 请求是否包含高危权限范围", ImplType: "oauth_policy", Window: "request", Type: TypeBool, Status: StatusActive},
 	"oauth_device_code_flow":  {Key: "oauth_device_code_flow", Definition: "是否为 OAuth Device Code 授权流", ImplType: "oauth_flow", Window: "request", Type: TypeBool, Status: StatusActive},
 	"account_aal":             {Key: "account_aal", Definition: "账号当前身份保障等级（AAL1/AAL2/AAL3）", ImplType: "idp_profile", Window: "lifetime", Type: TypeString, Status: StatusActive},
