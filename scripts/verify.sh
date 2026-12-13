@@ -72,7 +72,12 @@ run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/authz-probe" ./cmd/aut
 run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-replay" ./cmd/risk-replay
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-"${ROOT_DIR}/bin/risk-service" -addr="127.0.0.1:${PORT}" -rules-dir="${ROOT_DIR}/configs/rules" >"${EVIDENCE_DIR}/risk-service.log" 2>&1 &
+"${ROOT_DIR}/bin/risk-service" \
+  -addr="127.0.0.1:${PORT}" \
+  -rules-dir="${ROOT_DIR}/configs/rules" \
+  -ssf-hmac-secret="verify-ssf-secret" \
+  -ssf-issuers="https://idp.example.com" \
+  >"${EVIDENCE_DIR}/risk-service.log" 2>&1 &
 SRV_PID=$!
 
 READY=0
@@ -190,11 +195,64 @@ assert "feature_fallback_challenge" in d["obligations"], f"missing obligation: {
 assert d["challenge"]["type"] == "mfa" and d["challenge"]["method"] == "default", f"unexpected challenge: {d}"
 PY
 
+SSF_SET="$(python3 - <<'PY'
+import base64, hashlib, hmac, json, time
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+hdr = b64u(json.dumps({"alg": "HS256", "typ": "secevent+jwt"}, separators=(",", ":")).encode())
+claims = {
+    "iss": "https://idp.example.com",
+    "iat": int(time.time()),
+    "jti": "verify-ssf-jti-1",
+    "aud": "https://risk-service.local/v1/signals/ssf",
+    "sub_id": {"format": "iss_sub", "iss": "https://idp.example.com", "sub": "u_verify"},
+    "events": {
+        "https://schemas.openid.net/secevent/caep/event-type/session-revoked": {
+            "reason": "verify_script"
+        }
+    }
+}
+payload = b64u(json.dumps(claims, separators=(",", ":")).encode())
+signing_input = f"{hdr}.{payload}".encode()
+sig = b64u(hmac.new(b"verify-ssf-secret", signing_input, hashlib.sha256).digest())
+print(f"{hdr}.{payload}.{sig}")
+PY
+)"
+
+SSF_OK_CODE="$(curl -sS -o "${EVIDENCE_DIR}/last_ssf_ok.txt" -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/v1/signals/ssf" \
+  -H 'Content-Type: application/secevent+jwt' \
+  --data-raw "$SSF_SET")"
+if [[ "$SSF_OK_CODE" != "202" ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] POST /v1/signals/ssf valid SET expected 202, got ${SSF_OK_CODE}" >&2
+  exit 1
+fi
+
+if [[ "${SSF_SET: -1}" == "X" ]]; then SSF_TAMPERED="${SSF_SET%?}Y"; else SSF_TAMPERED="${SSF_SET%?}X"; fi
+SSF_BAD_OUT="${EVIDENCE_DIR}/last_ssf_bad.json"
+SSF_BAD_CODE="$(curl -sS -o "$SSF_BAD_OUT" -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/v1/signals/ssf" \
+  -H 'Content-Type: application/secevent+jwt' \
+  --data-raw "$SSF_TAMPERED")"
+if [[ "$SSF_BAD_CODE" != "400" ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] POST /v1/signals/ssf tampered SET expected 400, got ${SSF_BAD_CODE}" >&2
+  exit 1
+fi
+run_gate "live_http_surface" python3 - "$SSF_BAD_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["err"] == "authentication_failed", f"expected authentication_failed, got {d}"
+PY
+
 curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 GATE_HTTP="pass"
 
 echo "==> [5/6] drive real authz-probe --demo surface"
