@@ -152,6 +152,9 @@ func (s *HTTPServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = w.Write([]byte(s.svc.Engine().PrometheusMetrics()))
+	if router := s.svc.Router(); router != nil {
+		_, _ = w.Write([]byte(router.PrometheusMetrics()))
+	}
 	if s.ssf != nil {
 		_, _ = w.Write([]byte(s.ssf.PrometheusMetrics()))
 	}

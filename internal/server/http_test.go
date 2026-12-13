@@ -12,6 +12,7 @@ import (
 
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
+	"github.com/chinwe/risk-platform/internal/model"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
@@ -356,6 +357,103 @@ func TestHTTPSSFSignalEndpoint(t *testing.T) {
 		`risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1`,
 		`risk_ssf_signals_total{event_type="session-revoked",outcome="duplicate"} 1`,
 		`risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected %q in /metrics:\n%s", want, metrics)
+		}
+	}
+}
+
+func TestHTTPPolicyShadowMetricsAndWhitelist(t *testing.T) {
+	sandbox, err := engine.NewSafeExpressions(engine.StandardJitter())
+	if err != nil {
+		t.Fatalf("init sandbox: %v", err)
+	}
+	compiler, err := engine.NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("init compiler: %v", err)
+	}
+	primarySpecs, err := engine.LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("load primary rules: %v", err)
+	}
+	primaryRS, err := compiler.CompileAll("v-primary", primarySpecs)
+	if err != nil {
+		t.Fatalf("compile primary: %v", err)
+	}
+	candSpecs := make([]engine.RuleSpec, len(primarySpecs))
+	copy(candSpecs, primarySpecs)
+	for i := range candSpecs {
+		if candSpecs[i].ID == "R-01" {
+			candSpecs[i].Decision = model.EffectChallenge
+			for j := range candSpecs[i].Tests {
+				if candSpecs[i].Tests[j].Expect == model.EffectReject {
+					candSpecs[i].Tests[j].Expect = model.EffectChallenge
+				}
+			}
+		}
+	}
+	candRS, err := compiler.CompileAll("v-shadow", candSpecs)
+	if err != nil {
+		t.Fatalf("compile candidate: %v", err)
+	}
+
+	eng := engine.NewRuleEngine(primaryRS, sandbox, nil)
+	sm := degrade.NewStateMachine(degrade.StandardPolicy())
+	svc := service.NewRiskDecideService(eng, service.StaticFeatureProvider{}, sm, service.NewMemoryDecisionStore())
+	if err := svc.Router().Swap(&engine.PolicySnapshot{
+		Primary:   primaryRS,
+		Candidate: candRS,
+		Mode:      engine.ModeShadow,
+	}); err != nil {
+		t.Fatalf("router swap: %v", err)
+	}
+	ts := httptest.NewServer(NewHTTPServer(svc).Handler())
+	defer ts.Close()
+
+	reqBody := `{
+		"requestId": "req-http-shadow-1",
+		"subjectType": "user",
+		"subjectId": "u_http_shadow",
+		"tenantId": "t_A",
+		"action": "auth.login",
+		"eventType": "auth.login",
+		"sid": "sid-http-shadow-1",
+		"payload": {"result": "fail"},
+		"features": {
+			"login_fail_accounts_ip24": 25,
+			"did_account_cnt_7d": 4,
+			"asn_type": "idc"
+		}
+	}`
+	resp, err := http.Post(ts.URL+"/v1/risk/evaluate", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("POST /v1/risk/evaluate: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	wire := buf.String()
+	for _, forbidden := range []string{"cohort", "shadow", "score", "hits", "ruleName", "featureSnapshot"} {
+		if strings.Contains(wire, forbidden) {
+			t.Fatalf("wire leaked %q: %s", forbidden, wire)
+		}
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	var mBuf bytes.Buffer
+	_, _ = mBuf.ReadFrom(mResp.Body)
+	metrics := mBuf.String()
+	for _, want := range []string{
+		`risk_policy_route_total{cohort="primary",version="v-primary"} 1`,
+		`risk_shadow_eval_total{outcome="diff",primary_version="v-primary",shadow_version="v-shadow"} 1`,
+		`risk_shadow_diff_total{from="REJECT",to="CHALLENGE",primary_version="v-primary",shadow_version="v-shadow"} 1`,
+		`risk_rule_eval_total{rule_id="R-01",outcome="hit"} 1`,
 	} {
 		if !strings.Contains(metrics, want) {
 			t.Fatalf("expected %q in /metrics:\n%s", want, metrics)

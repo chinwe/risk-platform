@@ -4,9 +4,11 @@ import (
 	"context"
 	"flag"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -51,6 +53,11 @@ func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	rulesDir := flag.String("rules-dir", "./configs/rules", "Directory containing rule YAML files")
 	version := flag.String("rule-version", "v1.0.0", "Initial ruleset version")
+	candidateRulesDir := flag.String("candidate-rules-dir", "", "Directory containing candidate rule YAML files (falls back to CANDIDATE_RULES_DIR)")
+	candidateVersion := flag.String("candidate-version", "candidate-v1", "Candidate ruleset version (falls back to CANDIDATE_VERSION)")
+	routingMode := flag.String("routing-mode", "primary_only", "Policy routing mode: primary_only, shadow, canary (falls back to ROUTING_MODE)")
+	canaryPct := flag.Float64("canary-pct", 0, "Canary traffic percentage 0..100 (falls back to CANARY_PCT)")
+	shadowNonCanary := flag.Bool("shadow-non-canary", false, "Run shadow evaluation for non-canary traffic in canary mode (falls back to SHADOW_NON_CANARY)")
 	ssfSecret := flag.String("ssf-hmac-secret", "", "HS256 secret for POST /v1/signals/ssf (falls back to SSF_HMAC_SECRET)")
 	ssfIssuers := flag.String("ssf-issuers", "", "Comma-separated allowed SSF SET issuers")
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
@@ -59,8 +66,61 @@ func main() {
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
 	flag.Parse()
 
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
+
+	candDir := resolveFlagOrEnv(*candidateRulesDir, "CANDIDATE_RULES_DIR")
+	candVer := *candidateVersion
+	if !explicitFlags["candidate-version"] {
+		if envVal := resolveFlagOrEnv("", "CANDIDATE_VERSION"); envVal != "" {
+			candVer = envVal
+		}
+	}
+	modeStr := *routingMode
+	if !explicitFlags["routing-mode"] {
+		if envVal := resolveFlagOrEnv("", "ROUTING_MODE"); envVal != "" {
+			modeStr = envVal
+		}
+	}
+	mode := engine.RoutingMode(strings.TrimSpace(modeStr))
+	if !mode.Valid() {
+		logger.Error("invalid routing mode", "mode", modeStr)
+		os.Exit(1)
+	}
+
+	pct := *canaryPct
+	if !explicitFlags["canary-pct"] {
+		if envVal := resolveFlagOrEnv("", "CANARY_PCT"); envVal != "" {
+			parsed, err := strconv.ParseFloat(envVal, 64)
+			if err != nil {
+				logger.Error("invalid CANARY_PCT", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			pct = parsed
+		}
+	}
+	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 || pct > 100 {
+		logger.Error("canary-pct out of range [0, 100]", "value", pct)
+		os.Exit(1)
+	}
+	canaryBP := int(math.Round(pct * 100))
+
+	shadowNonCan := *shadowNonCanary
+	if !explicitFlags["shadow-non-canary"] {
+		if envVal := resolveFlagOrEnv("", "SHADOW_NON_CANARY"); envVal != "" {
+			parsed, err := strconv.ParseBool(envVal)
+			if err != nil {
+				logger.Error("invalid SHADOW_NON_CANARY", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			shadowNonCan = parsed
+		}
+	}
 
 	sandbox, err := engine.NewSafeExpressions(engine.StandardJitter())
 	if err != nil {
@@ -84,6 +144,21 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("compiled ruleset", "version", ruleSet.Version, "count", len(ruleSet.Rules))
+
+	var candidateRS *engine.RuleSet
+	if candDir != "" {
+		candSpecs, err := engine.LoadRulesFromDir(candDir)
+		if err != nil {
+			logger.Error("load candidate rules failed", "dir", candDir, "err", err)
+			os.Exit(1)
+		}
+		candidateRS, err = compiler.CompileAll(candVer, candSpecs)
+		if err != nil {
+			logger.Error("candidate rule compile gate rejected startup", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("compiled candidate ruleset", "version", candidateRS.Version, "count", len(candidateRS.Rules))
+	}
 
 	eng := engine.NewRuleEngine(ruleSet, sandbox, nil)
 	sm := degrade.NewStateMachine(degrade.StandardPolicy())
@@ -114,6 +189,17 @@ func main() {
 	}
 
 	svc := service.NewRiskDecideService(eng, fp, sm, store)
+	if err := svc.Router().Swap(&engine.PolicySnapshot{
+		Primary:           ruleSet,
+		Candidate:         candidateRS,
+		Mode:              mode,
+		CanaryBasisPoints: canaryBP,
+		ShadowNonCanary:   shadowNonCan,
+	}); err != nil {
+		logger.Error("invalid policy routing config", "err", err)
+		os.Exit(1)
+	}
+
 	srv := server.NewHTTPServer(svc)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
@@ -152,17 +238,50 @@ func main() {
 	signal.Notify(sighup, syscall.SIGHUP)
 	go func() {
 		for range sighup {
+			reloadTS := time.Now().UTC().Format(time.RFC3339)
 			newSpecs, err := engine.LoadRulesFromDir(*rulesDir)
 			if err != nil {
-				logger.Error("hot-reload read failed, keeping previous ruleset", "err", err)
+				svc.Router().RecordReload(false)
+				logger.Error("hot-reload read failed, keeping previous snapshot", "err", err)
 				continue
 			}
-			newRS, err := compiler.CompileAll(time.Now().UTC().Format(time.RFC3339), newSpecs)
+			newRS, err := compiler.CompileAll(reloadTS, newSpecs)
 			if err != nil {
-				logger.Error("hot-reload gate rejected, keeping previous ruleset", "err", err)
+				svc.Router().RecordReload(false)
+				logger.Error("hot-reload gate rejected, keeping previous snapshot", "err", err)
 				continue
 			}
-			eng.SwapRuleSet(newRS)
+
+			var newCandRS *engine.RuleSet
+			if candDir != "" {
+				newCandSpecs, err := engine.LoadRulesFromDir(candDir)
+				if err != nil {
+					svc.Router().RecordReload(false)
+					logger.Error("hot-reload candidate read failed, keeping previous snapshot", "err", err)
+					continue
+				}
+				newCandRS, err = compiler.CompileAll(candVer+"@"+reloadTS, newCandSpecs)
+				if err != nil {
+					svc.Router().RecordReload(false)
+					logger.Error("hot-reload candidate gate rejected, keeping previous snapshot", "err", err)
+					continue
+				}
+			}
+
+			cur := svc.Router().Snapshot()
+			newSnap := &engine.PolicySnapshot{
+				Primary:           newRS,
+				Candidate:         newCandRS,
+				Mode:              cur.Mode,
+				CanaryBasisPoints: cur.CanaryBasisPoints,
+				ShadowNonCanary:   cur.ShadowNonCanary,
+			}
+			if err := svc.Router().Swap(newSnap); err != nil {
+				svc.Router().RecordReload(false)
+				logger.Error("hot-reload swap failed, keeping previous snapshot", "err", err)
+				continue
+			}
+			svc.Router().RecordReload(true)
 			logger.Info("hot-reload succeeded", "version", newRS.Version, "count", len(newRS.Rules))
 		}
 	}()
