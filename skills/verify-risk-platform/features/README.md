@@ -8,5 +8,6 @@ User-facing journeys verified against real compiled binaries:
 4. `authz-probe --demo` (`authz-probe.md`): verifies Go AST/Spring scanning and black-box detection of all 3 planted defects (IDOR, list leak, 403/404 existence leak) with 0 false positives on the 2 secure endpoints.
 5. `risk-replay` batch iFCR CLI (`batch-replay-cli.md`): verifies offline JSONL historical replay against baseline vs candidate rule directories, determinism checking, transition/iFCR metrics, and CI exit codes `0`/`1`/`2`.
 6. `POST /v1/signals/ssf` (`ssf-signals.md`): verifies RFC 8417/8935 HS256 SET ingestion, CAEP revocation routing, `jti` idempotency, tampered-signature rejection (`400` `authentication_failed`), and `risk_ssf_signals_total` Prometheus metrics.
+7. Redis feature provider & async JSONL audit store (`audit-and-redis-adapters.md`): verifies RESP2 TCP Lua sliding-window fetching with L1 TTL cache and `degrade.StateMachine` feedback, plus the live `risk-service -> live_audit.jsonl -> risk-replay` closed loop.
 
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.
