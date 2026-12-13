@@ -1,5 +1,6 @@
 bin/
 .verify/
+.pstack/
 coverage.out
 *.test
 .DS_Store
