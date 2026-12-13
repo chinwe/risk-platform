@@ -1,0 +1,408 @@
+# risk-platform 详细架构设计文档
+
+本文档描述 `github.com/chinwe/risk-platform`（Go 云原生风险决策与认证安全平台）的整体分层架构、主决策链路、编译期门禁、多租户策略分层、灰度与无锁热加载、外部适配层、离线回放门禁、OpenID SSF 信号接收、黑盒越权探测及生产部署规范。文中所有包路径、规则 ID、错误码、CLI 参数、环境变量与 Prometheus 指标均与当前代码库严格一致。
+
+---
+
+## 1. 系统定位与分层架构
+
+`risk-platform` 面向安防 VSaaS 及多租户云原生业务，提供毫秒级在线风险决策服务（`cmd/risk-service`）、离线批量回放与 CI 变更门禁（`cmd/risk-replay`）以及黑盒越权探测工具（`cmd/authz-probe`）。
+
+系统采用**六边形 / 清洁分层架构**，将纯领域内核与传输层、外部 I/O 适配层彻底解耦，全仓库仅直接依赖 `github.com/google/cel-go` 与 `gopkg.in/yaml.v3`，所有 HTTP 路由、RESP2 TCP 客户端、JSONL 异步审计、SSF/JWS 验签与 AST 扫描均基于 Go 标准库实现。
+
+```mermaid
+graph TD
+    subgraph Entrypoints["入口层 (cmd/)"]
+        RS["cmd/risk-service<br/>在线风控微服务"]
+        RR["cmd/risk-replay<br/>离线批量回放 CLI"]
+        AP["cmd/authz-probe<br/>黑盒越权探测 CLI"]
+    end
+
+    subgraph TransportAndAdapters["传输层与外部适配层 (internal/)"]
+        HTTP["internal/server<br/>HTTP/Metrics/Health/Trace"]
+        SVC["internal/service<br/>RiskDecideService 编排"]
+        REDIS["internal/adapter/redis<br/>RESP2 TCP + L1 缓存 + 健康反馈"]
+        AUDIT["internal/adapter/audit<br/>异步有界 JSONL 审计存储"]
+        PROBE["internal/probe<br/>Go AST + Spring 注解越权探测"]
+    end
+
+    subgraph DomainKernel["纯领域内核 (Zero HTTP / Exec / SQL)"]
+        ENG["internal/engine<br/>CEL 沙箱 / 编译器 / 规则引擎 / PolicyRouter / Replay"]
+        DEG["internal/degrade<br/>迟滞状态机与五类动作降级矩阵"]
+        SSF["internal/ssf<br/>RFC 8417/8935 SET 验签与 CAEP 路由"]
+        FEAT["internal/feature<br/>滑动窗口与 Redis Lua 脚本"]
+        CAT["internal/catalog<br/>特征字典与威胁编号目录"]
+        MOD["internal/model<br/>领域模型与 DecisionView 白名单"]
+    end
+
+    RS --> HTTP
+    RS --> SVC
+    RS --> REDIS
+    RS --> AUDIT
+    RS --> ENG
+    RS --> DEG
+    RS --> SSF
+
+    RR --> ENG
+    RR --> MOD
+    AP --> PROBE
+
+    HTTP --> SVC
+    HTTP --> ENG
+    HTTP --> SSF
+    SVC --> ENG
+    SVC --> DEG
+    SVC --> MOD
+    REDIS --> DEG
+    REDIS --> FEAT
+    REDIS --> SVC
+    AUDIT --> MOD
+
+    ENG --> CAT
+    ENG --> MOD
+    DEG --> MOD
+```
+
+### 架构不变量（由 `scripts/arch_check.sh` 强制校验）
+
+| 约束维度 | 适用范围 | 强制不变量 | 违背后果 |
+|---|---|---|---|
+| 纯领域内核解耦 | `internal/catalog`, `internal/model`, `internal/degrade`, `internal/engine`, `internal/feature`, `internal/ssf` | 禁止导入 `net/http`、`os/exec`、`database/sql` | `arch_check.sh` 失败，CI 阻断 |
+| 确定性哈希约束 | `internal/engine` (`jitter.go`, `router.go`) | 禁止导入 `hash/maphash`（进程随机种子会破坏多副本与 Java/Go 双跑一致性） | `arch_check.sh` 失败，CI 阻断 |
+| 外部契约白名单 | `internal/model/model.go` (`DecisionView`) | 禁止在 `DecisionView` 中声明 `score`、`hits`、`featureSnapshot`、`ruleName` 等内部字段；`tenantTier`、`scope`、`cohort`、`shadow` 亦不进入外发 JSON | `arch_check.sh` 与 E2E 泄漏断言阻断 |
+| 零新增第三方依赖 | `go.mod` | 除 `cel-go` 与 `yaml.v3` 外，所有外部适配层与工具链仅使用 Go 标准库 | 代码审查与依赖审计阻断 |
+| 决策管线顺序 | `internal/service/decide.go` | 严格执行 `Idempotency -> Degrade -> FeatureFetch -> RuleEngine/PolicyRouter` | 单测与 E2E 降级断言失败 |
+| 多租户与热加载安全 | `internal/engine/compiler.go`, `engine.go`, `router.go` | 启动期 Fail-Fast；`SIGHUP` 热加载全量编译通过后经 `atomic.Pointer` 原子切换，失败保留旧快照 | 启动退出 / `reload{outcome="rejected"}` |
+
+---
+
+## 2. 主决策执行链路与降级优先矩阵
+
+### 主链路时序图
+
+`RiskDecideService.Evaluate`（`internal/service/decide.go`）严格按照 **`Idempotency -> Degrade -> FeatureFetch -> PolicyRouter`** 顺序执行，确保幂等命中零额外开销、降级态不触发下游雪崩、单次特征拉取失败即时走安全降级。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 调用方 (Gateway / IdP)
+    participant H as HTTPServer (/v1/risk/evaluate)
+    participant S as RiskDecideService
+    participant D as degrade.StateMachine
+    participant F as FeatureProvider (Redis/Static)
+    participant R as PolicyRouter (atomic.Pointer)
+    participant A as DecisionStore (JSONL/Memory)
+
+    C->>H: POST /v1/risk/evaluate (+ traceparent)
+    H->>S: Evaluate(ctx, req, nowMs)
+    alt 1. Idempotency 命中 (TTL 10m)
+        S-->>H: 直接返回缓存 DecisionView
+    else 2. 检查 Degrade 状态
+        S->>D: State()
+        alt D1 或 D2 降级态
+            S->>S: buildDegradedDecision(MatrixVerdict)
+            S->>A: Save(Decision{Degraded: true})
+            S-->>H: 返回降级 DecisionView
+        else NORMAL 正常态
+            S->>F: 3. Fetch(fetchCtx, req)
+            alt 特征拉取失败 / 超时
+                S->>S: buildDegradedDecision(StateD1)
+                S->>A: Save(Decision{Degraded: true, DegradeState: "D1"})
+                S-->>H: 返回 D1 降级 DecisionView
+            else 特征快照就绪
+                S->>R: 4. Evaluate(EvalInput)
+                R-->>S: RouteResult (Live + 可选 Shadow)
+                S->>A: Save(完整 Decision 快照含 FeatureSnapshot/Cohort/Shadow)
+                S->>S: 写入幂等缓存 + toWhitelistView 白名单脱敏
+                S-->>H: 返回 DecisionView
+            end
+        end
+    end
+    H-->>C: 200 OK (application/json)
+```
+
+### 动作分类与五类降级优先矩阵
+
+`model.ClassifyAction`（`internal/model/model.go`）将业务动作归类为 5 种 `RiskAction`，降级期由 `degrade.MatrixVerdict`（`internal/degrade/degrade.go`）给出确定性处置：
+
+| 动作类别 (`RiskAction`) | 动作匹配规则 (`ClassifyAction`) | `NORMAL` | `D1`（轻度降级 / 单次特征失败） | `D2`（重度降级 / 决策器不可用） |
+|---|---|---|---|---|
+| `ENTRY` | `auth.login`, `auth.mfa`, `auth.token.refresh`, `session.refresh` | 正常评估 | `CHALLENGE`（强制 MFA：`challenge={type:mfa,method:default}`, `obligations=[full_audit, force_mfa]`） | `CHALLENGE`（强制 MFA，风控不是安全底线，MFA 才是） |
+| `READ` | 包含 `:play`, `:view`, `:list`, `:query`, `:get`, `:read` | 正常评估 | `PASS`（只读放行 + `full_audit`） | `PASS`（只读放行 + `full_audit`） |
+| `WRITE` | 默认兜底（含空字符串或未匹配写动作） | 正常评估 | `REJECT`（Fail-Closed + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
+| `SENSITIVE` | `auth.recovery`, `auth.mfa.reset`, `oauth.device_code`, `oauth.consent`, `agent.tool_call`，或含 `export`/`batch`/`download`/`cross_tenant`/`share:create`/`bulk`/`dump` | 正常评估 | `REJECT`（Fail-Closed + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
+| `DEVICE_ACCESS` | 前缀 `device:provision`, `device:register`, `device:credential` | 正常评估 | `PASS`（设备接入放行 + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
+
+### 迟滞降级状态机 (`degrade.StateMachine`)
+
+默认策略 `degrade.StandardPolicy()` 采用时间窗迟滞防抖动与 D2 硬上限升级：
+
+- **健康判定条件**：`deciderAvailable == true` 且 `errorRate <= 0.05`（5%）且 `p99Ms <= 50ms`。
+- **进入降级**：`!deciderAvailable` 时立即跃迁至 `D2`；否则在 `NORMAL` 下持续不健康满 `EnterHoldMs = 30s` 进入 `D1`。
+- **升级至 D2**：在 `D1` 下持续不健康满 `D1ToD2Ms = 600s`（10 分钟）升级至 `D2`。
+- **D2 硬上限告警**：在 `D2` 下持续不健康满 `D2MaxMillis = 30m` 置位 `HardCapEscalated() == true`。
+- **恢复正常**：在 `D1` 或 `D2` 下持续健康满 `RecoverHoldMs = 120s` 恢复 `NORMAL` 并重置硬上限标记。
+
+---
+
+## 3. 规则引擎、CEL 沙箱、确定性抖动与编译期门禁
+
+### DSL 翻译与 CEL 安全沙箱
+
+- **DSL 预处理器（`internal/engine/translator.go`）**：`TranslateDSL` 在跳过字符串字面量的前提下，将可读性关键字 `and`/`or`/`not` 转换为 `&&`/`||`/`!`，并自动把 `jgt/jgte/jlt/jlte(a, b)` 改写为 4 参数形式 `jgt/jgte/jlt/jlte(a, b, __sid__, __rule_id__)`，使编译后的 `cel.Program` 保持完全不可变与无锁并发复用。
+- **沙箱边界（`internal/engine/cel_env.go`）**：
+  - 非图灵完备，无循环、无反射、无系统调用。
+  - 白名单函数：`jgt`、`jgte`、`jlt`、`jlte`、`max`、`min`、`abs`、`ceil`、`floor`、`round`、`coalesce`、`contains`、`re_matches`（Go 标准库线性时间 RE2）。
+  - 执行期硬限：`cel.CostLimit(10_000)`、`cel.InterruptCheckFrequency(100)`，外层 `safeEval` 捕获任何 panic 并隔离为单规则 `circuit` 跳过。
+- **确定性阈值抖动（`internal/engine/jitter.go`）**：
+  - 默认 `StandardJitter()` 抖动幅度 `pct = 0.05`（±5%，合法区间 `[0, 0.5]`）。
+  - `Bucket(sid, ruleID)` 精确复刻 Java 32-bit `String.hashCode` 与 `Objects.hash(sid, ruleId)`，映射到 `[-100, 100]`，计算 `EffectiveThreshold = base * (1 + bucket/100 * pct)`，对抗攻击者探测固定阈值边界，同时确保多副本与回放 100% 确定性。
+- **规则心跳检测（`internal/engine/heartbeat.go`）**：`RuleHeartbeat` 监控窗口内规则命中数相对期望基线的跌落比例（`< floorRatio` 触发 `HeartbeatAlert`），防止特征断流或错误规则导致的静默失效。
+
+### 特征目录与缺失回退优先级
+
+特征字典（`internal/catalog/catalog.go`）统一登记 41 个 `ACTIVE` 特征、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
+
+1. **特征级默认值注入（`FallbackDefault`）**：若特征配置为 `default_value`（如 `dbsc_bound=false`、`dpop_bound=false`、`oauth_app_verified=false`）**且**规则未显式声明 `on_missing: challenge`，则向求值上下文注入 `FallbackValue` 继续执行表达式。
+2. **挑战降级（`FallbackChallenge`）**：若规则声明 `on_missing: challenge` **或**特征配置为 `challenge`（如 `login_fail_accounts_ip24`、`geo_velocity_kmh`、`daily_export_minutes`），则跳过该规则并记入 `outcome="fallback"`；若规则非 `shadow`，将本次决策提升至至少 `CHALLENGE` 并附加 `feature_fallback_challenge` obligation（无显式 challenge 动作时自动补齐 `{type: "mfa", method: "default"}`）。
+3. **默认放行跳过（`FallbackPass`）**：其余特征缺失按 `feature_missing_pass` 跳过并记入 `outcome="skip"`。
+
+### 内置规则清单（`configs/rules/*.yaml`）
+
+| 规则 ID | 规则名称 | 监听事件 | 状态 | 优先级 | 决策 | 威胁编号 | 核心检测逻辑与作用域 |
+|---|---|---|---|---|---|---|---|
+| `R-01` | `CRED_STUFFING_BURST` | `auth.login` (`payload.result == 'fail'`) | `active` | 100 | `REJECT` | `AT1-2.1`, `AT1-1.3` | 全局基线：同 /24 段失败账号 >=5 且（同设备 >=3 账号或 IDC/代理 ASN），`short_circuit: true` |
+| `R-01-PRO` | `CRED_STUFFING_BURST_PRO_INSTALLER` | `auth.login` (`payload.result == 'fail'`) | `active` | 100 | `CHALLENGE` | `AT1-2.1`, `AT1-1.3` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-01`：阈值放宽至 >=15 账号且（>=10 设备账号或 IDC/代理），提供 `[passkey, totp]` 替代核验 |
+| `R-02` | `SMS_BOMB` | `auth.sms_send` | `active` | 90 | `CHALLENGE` | `AT1-3.2`, `AT1-2.2` | 单号高频、同 IP 多号码批量或“只发不验”（`sms_verify_ratio != null && < 0.1`） |
+| `R-03` | `ATO_NEW_DEVICE_GEO` | `auth.login` (`payload.result == 'success'`) | `active` | 80 | `CHALLENGE` | `AT1-3.1`, `AT1-2.3` | 账号年龄 >72h 且新设备 + 高速位移（>800 km/h）或 IDC/代理 ASN |
+| `R-04` | `EXPORT_VOLUME_ANOMALY` | `video.export` | `shadow` | 70 | `REVIEW` | `AT1-3.2` | 当日导出时长超 `max(120, role_p99_export_minutes * 3)` 相对基线 |
+| `R-05` | `SESSION_COOKIE_REPLAY` | `session.refresh` | `active` | 95 | `REJECT` | `AT1-5.1` | 未绑定 DBSC 且会话期 IP/ASN 与 JA4 指纹同时漂移（防 Infostealer 重放） |
+| `R-06` | `OAUTH_DEVICE_CODE_PHISHING` | `oauth.consent` | `active` | 92 | `REJECT` | `AT1-5.2` | OAuth Device Code 授权流 + 未认证应用 + 高危权限范围 |
+| `R-07` | `RECOVERY_AAL_DOWNGRADE` | `auth.recovery` | `active` | 96 | `REJECT` | `AT1-5.3` | `AAL2`/`AAL3` 高保障账号在找回恢复流程中发生保障等级降级 |
+| `R-08` | `AGENT_UNBOUND_SENSITIVE_CALL` | `agent.tool_call` | `active` | 85 | `CHALLENGE` | `AT1-5.4` | Agentic AI 调用敏感工具时未绑定 DPoP 或 1 分钟调用次数 >=20，触发 `step_up_approval` |
+
+### 编译期门禁错误码全表（`internal/engine/compiler.go`）
+
+所有规则在启动期与 `SIGHUP` 热加载期均须通过 `RuleCompiler.CompileAll` 全量静态与沙箱自测门禁：
+
+| 错误码 | 校验维度 | 触发条件 |
+|---|---|---|
+| `E_SCHEMA` | 基础 Schema | `id`/`name`/`when.event`/`expr` 为空，或 `decision` 非 `PASS`/`CHALLENGE`/`REVIEW`/`REJECT` |
+| `E_STATUS_INVALID` | 状态枚举 | `status` 不在 `{draft, shadow, gray, active, suspended, deprecated}` 中 |
+| `E_PRIORITY_RANGE` | 优先级范围 | `priority` 超出 `[0, 999]` |
+| `E_SCORE_RANGE` | 分值范围 | `score` 超出 `[0, 100]` |
+| `E_ON_MISSING_INVALID` | 缺失策略 | `on_missing` 非空且不为 `challenge`/`pass` |
+| `E_SCOPE_INVALID` | 多租户作用域 | `scope.tenant_tiers` 含非法层级或 `scope.tenant_ids` 含空白租户 ID |
+| `E_OVERRIDE_UNSCOPED` | 覆写作用域 | 声明了 `overrides_rule` 但 `scope` 为空（全局规则禁止覆写其他规则） |
+| `E_OVERRIDE_TARGET_MISSING` | 覆写目标合法性 | `overrides_rule` 指向自身、目标不存在、目标本身是覆写规则（禁止链式覆写）或目标非全局基线规则 |
+| `E_OVERRIDE_EVENT_MISMATCH` | 覆写事件一致 | 覆写规则与目标规则的 `when.event` 不一致 |
+| `E_COMPLIANCE_FLOOR_OVERRIDE` | 合规底线保护 | 试图对 `compliance_floor: true` 的基线规则进行决策降级或停用（`suspended`/`deprecated`/`draft`） |
+| `E_THREAT_EMPTY` | 威胁追溯 | `threats` 为空（必须关联至少一个威胁编号） |
+| `E_THREAT_UNKNOWN` | 威胁字典 | 引用了 `internal/catalog` 未登记的威胁编号 |
+| `E_FEATURE_UNKNOWN` | 特征字典 | `features` 引用了未登记特征 |
+| `E_FEATURE_INACTIVE` | 特征生命周期 | `features` 引用了非 `ACTIVE`（如 `DEPRECATED`/`DRAFT`）特征 |
+| `E_EVIDENCE_INSUFFICIENT` | 多维证据（C-09） | `decision == REJECT` 但 `evidence_required < 2` |
+| `E_ACTION_SHAPE` | 动作结构 | 单条 `action` 映射包含的动作键数量不等于 1 |
+| `E_ACTION_UNKNOWN` | 动作白名单 | 动作键不在 13 种允许动作集合中 |
+| `E_ALERT_NO_DEDUP` | 告警去重 | `alert` 动作缺少 `dedup` 去重窗口 |
+| `E_ACTION_NO_TTL` | 挑战有效期 | `challenge` 动作缺少 `ttl` |
+| `E_COMPLIANCE_FACE_SOLE_METHOD` | 生物识别合规 | `challenge.type` 为 `face`/`liveness`/`biometric_face`/`face_recognition` 时，`alternatives` 缺少非生物替代核验方式 |
+| `E_ACTION_NO_EXPIRY` | 惩戒有效期 | `suspend_action`/`freeze_account`/`block_ip`/`rate_limit` 缺少 `duration` 或 `ttl` |
+| `E_ACTION_ONLY_ALERT` | 拒绝动作有效性 | `decision == REJECT` 时动作列表仅包含 `alert`/`notify` |
+| `E_ACTION_TOO_LONG` | 表达式长度 | `expr` 或 `when.filter` 超过 2000 字符 |
+| `E_HARDCODED_UID` | 防硬编码 | 表达式中硬编码 `u_\d{3,}` 用户 ID |
+| `E_HARDCODED_LITERAL` | 防硬编码 | 表达式中硬编码手机号、IPv4 地址或 12 位以上设备 SN |
+| `E_REDOS_REGEX` | 正则防回溯 | 表达式包含嵌套量词模式（ReDoS 风险） |
+| `E_FUNCTION_NOT_ALLOWED` | 函数白名单 | 调用 `seq.*` 或未注册/不匹配重载的函数 |
+| `E_VAR_UNDECLARED` | 变量作用域 | `expr` 引用未在 `features` 中声明的变量，或 `when.filter` 引用非允许上下文变量 |
+| `E_SYNTAX` | 语法解析 | CEL 编译语法错误 |
+| `E_JITTER_BYPASS` | 防抖动绕过 | 对 `TypeNumber` 数值特征使用裸 `>`/`>=`/`<`/`<=` 比较，必须改用 `jgt`/`jgte`/`jlt`/`jlte` |
+| `E_TESTS_INSUFFICIENT` | 内嵌自测门禁 | `active` 规则缺少 `hit`/`miss`/`boundary` 三类用例，或零抖动沙箱执行用例报错/结果与 `expect` 不符 |
+
+---
+
+## 4. 安防 VSaaS 多租户与 B/C 端策略分层
+
+安防 VSaaS 同时服务 C 端家庭用户与 B 端 PRO 安装商 / 企业客户：安装商单台设备或单网段常集中维护数十个客户账号，直接复用 C 端撞库阈值会导致严重误杀。平台在引擎内核中原生实现多租户分层模型：
+
+- **租户层级（`model.TenantTier`）**：支持 `consumer`、`pro_installer`、`enterprise`；请求未传 `tenantTier` 时默认仅匹配全局基线规则。
+- **作用域匹配（`RuleScope`）**：`tenant_tiers` 与 `tenant_ids` 均为空表示全局基线规则；两者同时配置时取交集（AND）。
+- **单层覆写与优先级裁决（`resolveOverrides`）**：
+  - 覆写仅允许单层（子规则 -> 全局基线规则），禁止链式覆写。
+  - 当多条作用域匹配的子规则同时覆写同一基线规则时，按 **`tenant_id` 精确租户 > `tenant_tier` 层级 > `priority` 降序 > `rule_id` 字典序升序** 选出唯一胜出者。
+  - 被覆写的基线规则跳过执行，在内部 `Skips` 中记录 `overridden_by:<winnerRuleID>` 并递增 `risk_rule_eval_total{outcome="skip"}`。
+- **合规底线不可削弱**：基线规则标记 `compliance_floor: true` 后，任何租户/层级覆写都不得降低其决策强度（`PASS(0) < CHALLENGE(1) < REVIEW(2) < REJECT(3)`）或将其停用，编译期直接以 `E_COMPLIANCE_FLOOR_OVERRIDE` 拒绝加载。
+- **典型落盘案例**：同一组突发登录特征（`login_fail_accounts_ip24=20, did_account_cnt_7d=3, asn_type="broadband"`），C 端（空或 `consumer`）命中 `R-01` 返回 `REJECT`；B 端 `pro_installer` 走 `R-01-PRO` 放行 `PASS`；当 `did_account_cnt_7d=12` 越过 B 端阈值时返回 `CHALLENGE` 并下发 `[passkey, totp]` 替代核验，且外部响应严格不泄露 `tenantTier` 或 `R-01-PRO`。
+
+---
+
+## 5. 策略灰度、Shadow 影子评估与 `atomic.Pointer` 无锁热加载
+
+`PolicyRouter`（`internal/engine/router.go`）持有 `atomic.Pointer[PolicySnapshot]`，在一次无锁指针读取内锁定当前请求所见的完整路由视图（Primary + Candidate + Mode + CanaryBasisPoints + ShadowNonCanary）：
+
+- **三种路由模式（`RoutingMode`）**：
+  - `primary_only`：100% 流量走 Primary 规则集（默认）。
+  - `shadow`：100% 线上决策来自 Primary，同时使用 Candidate 规则集同步执行影子评估并对比 `Effect` / `ReasonCategory` 差异。
+  - `canary`：按 `DeterministicBucket(tenantID, subjectID, sid)` 确定性分桶，桶号 `< CanaryBasisPoints`（`round(canaryPct * 100)`，范围 `0..10000`）进入 `canary` 队列由 Candidate 做出线上决策；其余进入 `primary` 队列（若开启 `-shadow-non-canary`，非灰度流量同步执行影子评估）。
+- **确定性分桶算法**：优先对 `tenantID + "\x00" + subjectID`（两者皆空时退化为 `sid`）计算 `SHA-256`，取大端前 4 字节对 `10000` 取模。同一主体重试与多副本 Pod 路由结果完全一致。
+- **主计数器零污染**：影子评估调用 `evaluateWith(snap.Candidate, in, false)`，`recordCounters = false` 确保主规则集的 `risk_rule_eval_total` 不会被影子流量翻倍污染；影子对比结果仅计入 `risk_shadow_eval_total`、`risk_shadow_diff_total` 并写入内部审计记录 `Decision.Shadow`，不进入外部 `DecisionView`。
+- **`SIGHUP` 双规则集无锁热加载**：收到 `SIGHUP` 后，`cmd/risk-service` 重新读取并编译 Primary（及已配置的 Candidate）目录；仅当全部规则通过编译期门禁后，才调用 `Router.Swap` 原子切换指针并记录 `risk_policy_reload_total{outcome="success"}`。任一读取或门禁失败均记录 `outcome="rejected"`，保持 `/readyz` 健康与旧快照持续服务。
+
+---
+
+## 6. 外部适配层与回放闭环
+
+### Redis 滑动窗口特征适配器（`internal/adapter/redis`）
+
+- **纯标准库 RESP2 客户端（`resp.go`）**：原生实现 RESP2 TCP 协议（支持 `AUTH`、`PING`、`EVAL`），避免引入重型第三方依赖，建连默认超时 `500ms`。
+- **10s 分桶 Hash Lua（`internal/feature/sliding_window.go`）**：执行 `RedisBucketedHashIncrLua` 聚合滑动窗口计数并惰性清理过期桶，避免突发流量下 ZSET 内存膨胀（同包预置 `RedisHLLWindowAddLua` 用于 1 分钟 HLL 基数统计）。
+- **事件到特征查询映射（`provider.go`）**：
+  - `auth.login` -> `login_fail_cnt_uid`（`bucket=10s, window=300s`）
+  - `sms.send` -> `sms_send_cnt_phone`（`bucket=10s, window=3600s`）
+  - `video.play` -> `ticket_issue_cnt_uid`（`bucket=10s, window=3600s`）
+  - `agent.tool_call` -> `agent_tool_call_cnt_1m`（`bucket=10s, window=60s`）
+  - 其他事件默认 -> `deny_cnt_uid`（`bucket=10s, window=300s`）
+- **L1 缓存与健康反馈**：单源超时默认 `15ms`，本地 L1 缓存默认 `CacheTTL = 2s`（按 `tenantId|subjectId|eventType` 缓存）；内部维护 32 样本环形健康窗口（`HealthWindow = 32`），每次远程拉取后实时计算错误率与 P99 延迟并回调 `degrade.StateMachine.OnSignal`。
+
+### 异步 JSONL 审计存储（`internal/adapter/audit/jsonl_store.go`）
+
+- **双通道设计**：同步写入有界内存索引（默认 `MaxMemoryRecords = 10000`，FIFO 淘汰）支撑 `POST /v1/risk/replay` 实时单笔回放；异步投递至有界写队列（默认 `QueueSize = 1024`），由单后台 goroutine 经 64KB `bufio.Writer` 顺序追加落盘。
+- **非阻塞保护与优雅刷盘**：写队列满载或已关闭时采用非阻塞丢弃并计入 `risk_audit_write_total{outcome="dropped"}`，确保审计 I/O 抖动绝不拖慢主决策链路；进程收到 `SIGTERM`/`SIGINT` 后调用 `Close(ctx)` 排空队列并执行 `fsync`。
+
+### 离线批量回放与 CI 门禁（`cmd/risk-replay`, `internal/engine/batch_replay.go`）
+
+`risk-replay` 直接消费 `risk-service -audit-jsonl` 产出的 `model.Decision` JSONL，对比 Baseline 与 Candidate 两套规则集：
+
+- **确定性双跑校验**：每条历史决策在 Candidate 引擎上连续求值两次，若 `Effect`、`Score` 或命中 `RuleID` 序列不一致则置 `deterministic = false`。
+- **核心变更指标**：统计总样本数 `total`、变更数 `changed`、状态迁移分布 `transitions`、新增拒绝率 `newRejectRate`、新增挑战率 `newChallengeRate`、综合拦截变化率 `ifcr = (newRejectCount + newChallengeCount) / total`、Active/Shadow 规则命中增量及候选引擎 P50/P95/P99 微秒延迟。
+- **退出码契约**：
+  - `0`：门禁全部通过且 `deterministic == true`。
+  - `1`：超出 `--max-new-reject-rate` / `--max-new-challenge-rate` 阈值或非确定性。
+  - `2`：参数非法、输入文件读取失败、JSONL 解析错误或规则编译门禁失败。
+
+---
+
+## 7. OpenID SSF 信号接收与黑盒越权探测
+
+### OpenID SSF Push Delivery（`internal/ssf/ssf.go`）
+
+`POST /v1/signals/ssf` 实现 RFC 8417（Security Event Token）与 RFC 8935（Push Delivery）：
+
+- **安全校验链**：强制 `Content-Type: application/secevent+jwt`、请求体上限 `256KB` -> HS256 JWS 验签 -> `jti`/`iss`/`events` 非空校验 -> `AllowedIssuers` 白名单校验 -> `ExpectedAudience` 校验 -> `iat` 时钟偏移校验（默认 `MaxSkewSec = 300s`）-> `jti` 防重放去重（默认 `JTITTLSec = 3600s`，重复事件幂等返回 `202 Accepted` 并计入 `outcome="duplicate"`）。
+- **CAEP 事件到处置动作映射**：
+
+| CAEP 事件 URI（`https://schemas.openid.net/secevent/caep/event-type/...`） | 触发处置动作 (`ActionType`) |
+|---|---|
+| `session-revoked` | `force_logout`, `revoke_ticket` |
+| `credential-change` | `force_logout`, `revoke_ticket` |
+| `token-claims-change` | `revoke_ticket` |
+| `assurance-level-change` | `require_mfa` |
+| `device-compliance-change` | `current_status == "not-compliant"` 时 `force_logout`，否则 `require_mfa` |
+
+- **RFC 8935 错误响应**：校验失败返回 HTTP `400` 与 `{"err":"...","description":"..."}`（错误码：`invalid_request`、`authentication_failed`、`invalid_issuer`、`invalid_audience`）；未配置 `-ssf-hmac-secret` 时返回 HTTP `501`（`not_configured`）。
+
+### 黑盒越权探测 CLI（`cmd/authz-probe`, `internal/probe/probe.go`）
+
+- **双语言源码路由发现**：使用 Go 标准库 `go/parser` 遍历 AST 提取 `HandleFunc`/`Handle` 路由（支持包级字符串常量折叠与 `+` 拼接），并兼容扫描 Java Spring `@GetMapping`/`@PostMapping`/`@PutMapping`/`@DeleteMapping`/`@PatchMapping` 注解；自动将包含 `export`/`batch`/`share` 的路径标记为 `HighRisk`（升级为 `CRITICAL`）。
+- **三类核心缺陷判定**：
+  - `LIST_LEAK`：集合接口以 Tenant A 身份请求，若 2xx 响应体包含他租户标记（`--other-marker`）判为 `VULNERABLE`。
+  - `CROSS_TENANT`：Tenant A 访问 Tenant B 资源返回 2xx 判为 `VULNERABLE`。
+  - `EXISTENCE_LEAK`：Tenant A 访问 Tenant B 资源与访问不存在资源（`nonexistent_999999`）虽均返回 403/404，但归一化响应指纹（状态码 + 脱敏数字正文前 120 字节）不一致，判为存在性泄露。
+- **内置靶机与退出码**：`authz-probe --demo` 启动内置测试靶机（含 3 个植入缺陷与 2 个安全接口）；退出码 `0` 表示通过，`1` 表示发现 `HIGH`/`CRITICAL` 缺陷，`2` 表示执行或参数错误。
+
+---
+
+## 8. API 契约、CLI 参数、Prometheus 指标与部署要点
+
+### HTTP API 一览（`internal/server/http.go`）
+
+所有接口均透传 W3C `traceparent` 响应头；`/v1/risk/*` 请求体上限 `1MB`，`/v1/signals/ssf` 上限 `256KB`。
+
+| 方法与路径 | 用途 | 成功状态码 | 关键约束 |
+|---|---|---|---|
+| `POST /v1/risk/evaluate` | 在线风险决策 | `200 OK` | 返回严格白名单 `DecisionView`（含 `decisionId`, `effect`, `reasonCategory`, `ttlSec`, `challenge`, `obligations`, `degraded`, `evaluatedAt`） |
+| `POST /v1/risk/replay` | 单笔决策即时回放 | `200 OK` | 传 `{"decisionId":"..."}`；未找到返回 `404` |
+| `POST /v1/signals/ssf` | OpenID SSF/CAEP 信号推送接收 | `202 Accepted` | 须 `Content-Type: application/secevent+jwt`；未启用返回 `501`，校验失败返回 `400` |
+| `GET /healthz` | 存活探针 | `200 OK` | 返回 `{"status":"ok"}` |
+| `GET /readyz` | 就绪探针 | `200 OK` / `503` | 优雅停机阶段置为 `not_ready` 返回 `503` |
+| `GET /metrics` | Prometheus OpenMetrics 暴露 | `200 OK` | `text/plain; version=0.0.4; charset=utf-8` |
+
+### CLI 参数与环境变量
+
+#### `cmd/risk-service`
+
+| CLI Flag | 环境变量回退 | 默认值 | 说明 |
+|---|---|---|---|
+| `-addr` | — | `:8080` | HTTP 监听地址 |
+| `-rules-dir` | — | `./configs/rules` | 主规则 YAML 目录 |
+| `-rule-version` | — | `v1.0.0` | 初始主规则集版本 |
+| `-candidate-rules-dir` | `CANDIDATE_RULES_DIR` | `""` | 候选规则 YAML 目录（`shadow`/`canary` 必填） |
+| `-candidate-version` | `CANDIDATE_VERSION` | `candidate-v1` | 候选规则集版本 |
+| `-routing-mode` | `ROUTING_MODE` | `primary_only` | 路由模式：`primary_only` / `shadow` / `canary` |
+| `-canary-pct` | `CANARY_PCT` | `0` | 灰度比例 `0..100` |
+| `-shadow-non-canary` | `SHADOW_NON_CANARY` | `false` | `canary` 模式下对非灰度流量同时跑影子评估 |
+| `-ssf-hmac-secret` | `SSF_HMAC_SECRET` | `""` | SSF HS256 验签密钥（非空即启用 `/v1/signals/ssf`） |
+| `-ssf-issuers` | — | `""` | 逗号分隔的允许 SSF Issuer 白名单 |
+| `-ssf-audience` | — | `https://risk-service.local/v1/signals/ssf` | 期望 SSF SET Audience |
+| `-redis-addr` | `REDIS_ADDR` | `""` | Redis TCP 地址（非空即启用 Redis 特征适配层） |
+| `-redis-password` | `REDIS_PASSWORD` | `""` | Redis `AUTH` 密码 |
+| `-audit-jsonl` | `AUDIT_JSONL` | `""` | 异步 JSONL 决策审计落盘路径 |
+
+#### `cmd/risk-replay`
+
+| CLI Flag | 默认值 | 说明 |
+|---|---|---|
+| `--input` | 必填 | `model.Decision` JSONL 输入文件路径 |
+| `--baseline` | 必填 | 基线规则目录 |
+| `--candidate` | 必填 | 候选规则目录 |
+| `--max-new-reject-rate` | `0.005` | 允许最大新增拒绝率（`<0` 禁用） |
+| `--max-new-challenge-rate` | `0.05` | 允许最大新增挑战率（`<0` 禁用） |
+| `--format` | `markdown` | 输出格式：`markdown` 或 `json` |
+| `--output` | `""` | 可选 JSON 报告落盘路径 |
+
+#### `cmd/authz-probe`
+
+| CLI Flag | 默认值 | 说明 |
+|---|---|---|
+| `--demo` | `false` | 启动内置靶机运行演示（3 缺陷 + 2 安全接口） |
+| `--src` | `""` | 待扫描源码目录（Go AST + Spring 注解） |
+| `--base-url` | `""` | 目标 Staging 环境基址 |
+| `--token-a` / `--token-b` | `""` | 租户 A / 租户 B Bearer Token |
+| `--resource` | 可重复 | 资源种子对 `param=valA:valB` |
+| `--other-marker` | `t_B` | 列表泄露检测的他租户标记 |
+| `--report-dir` | `""` | 可选输出 `report.md` 与 `report.json` 的目录 |
+
+### Prometheus 指标全表
+
+| 指标名 | 类型 | 标签 | 来源组件 |
+|---|---|---|---|
+| `risk_rule_eval_total` | Counter | `rule_id`, `outcome` (`hit`/`miss`/`skip`/`circuit`/`shadow`/`fallback`) | `internal/engine/engine.go` |
+| `risk_policy_route_total` | Counter | `cohort` (`primary`/`canary`), `version` | `internal/engine/router.go` |
+| `risk_shadow_eval_total` | Counter | `outcome` (`match`/`diff`), `primary_version`, `shadow_version` | `internal/engine/router.go` |
+| `risk_shadow_diff_total` | Counter | `from`, `to`, `primary_version`, `shadow_version` | `internal/engine/router.go` |
+| `risk_policy_reload_total` | Counter | `outcome` (`success`/`rejected`) | `internal/engine/router.go` |
+| `risk_ssf_signals_total` | Counter | `event_type`, `outcome` (`accepted`/`duplicate`/`rejected`) | `internal/ssf/ssf.go` |
+| `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
+| `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
+
+### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
+
+`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 8 大端到端场景：
+
+| 测试用例 | 验证范围 |
+|---|---|
+| `TestE2E_LiveRedisFeatureFetchAndDegradeTransition` | 进程内真实 TCP RESP2 服务器（`AUTH`/`PING`/`EVAL`）+ 实时特征拉取 + 错误注入触发降级（`SENSITIVE` fail-closed、`ENTRY` 强制 MFA）+ 白名单防泄漏 + `risk_feature_fetch_total` |
+| `TestE2E_MultiTenantProInstallerLayering` | 默认/C 端命中 `R-01` (`REJECT`)、B 端 `pro_installer` 走 `R-01-PRO` 放行 (`PASS`) 及高突发 `CHALLENGE`（含 `passkey`/`totp` 替代方式）+ 防泄漏 |
+| `TestE2E_PolicyShadowCanaryAndSIGHUPHotReload` | `shadow` 路由差值指标与主计数器零污染、`SIGHUP` 非法规则拒绝保留旧快照且 `/readyz=200`、恢复规则热加载成功、`canary 50%` 确定性分桶 |
+| `TestE2E_IdempotencyAndSingleDecisionReplay` | 相同 `idempotencyKey` 幂等返回同 `decisionId` 与 `effect` + `POST /v1/risk/replay` 一致性回放 |
+| `TestE2E_SSFSignalPushDelivery` | HS256 SET 推送 `202`、同 `jti` 重复推送 `202` + `duplicate` 指标、篡改签名 `400 authentication_failed`、错误 `Content-Type` `400 invalid_request` |
+| `TestE2E_AuditJSONLToRiskReplayCLIGate` | 多类在线决策经 `SIGTERM` 优雅落盘 JSONL -> `risk-replay` 同规则集退出 `0`、收紧候选规则超阈值退出 `1`、缺失输入退出 `2` |
+| `TestE2E_AuthzProbeCLIDemo` | 真实 `authz-probe --demo` 二进制退出码 `1` 并输出 `VULNERABLE` 与 `EXISTENCE_LEAK` 缺陷报告 |
+| `TestE2E_PostLoginDefenseAndFallbackSemantics` | 登录后纵深规则 `R-05`~`R-08` 实时评估 + `FallbackDefault`（`dbsc_bound` 缺省注入）与 `FallbackChallenge`（`login_fail_accounts_ip24` 缺失升级挑战） |
+
+### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
+
+- **容器镜像**：多阶段静态编译（`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`），运行镜像采用 `gcr.io/distroless/static-debian12:nonroot`，最小攻击面运行 `risk-service` 与 `authz-probe`。
+- **资源与 GC 调优**：`requests: 250m CPU / 256Mi`，`limits: 1000m CPU / 512Mi`，显式配置 `GOMEMLIMIT=400MiB` 防止容器 OOMKill。
+- **探针与优雅停机**：`startupProbe`/`readinessProbe` 探测 `/readyz`，`livenessProbe` 探测 `/healthz`；`terminationGracePeriodSeconds: 30` 配合 `preStop: sleep 5` 等待 Service Endpoint 摘除，进程收到 `SIGTERM` 后立即将 `/readyz` 置为 `503`，在 15s 超时内排空在途 HTTP 请求并完成 JSONL 审计队列刷盘 `fsync`。
+- **弹性伸缩与指标抓取**：HPA 配置 `3..12` 副本（目标 CPU 利用率 `65%`），Pod Annotation 自动对接 Prometheus 抓取 `:8080/metrics`。

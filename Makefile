@@ -1,4 +1,4 @@
-.PHONY: verify loop arch test build run demo docker
+.PHONY: verify loop arch test e2e build run demo docker
 
 verify:
 	bash scripts/verify.sh
@@ -11,6 +11,9 @@ arch:
 
 test:
 	go test -race -v ./...
+
+e2e:
+	go test -race -v ./test/e2e/...
 
 build:
 	go build -o bin/risk-service ./cmd/risk-service
