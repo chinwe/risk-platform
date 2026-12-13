@@ -1,0 +1,1195 @@
+package e2e
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/chinwe/risk-platform/internal/ssf"
+)
+
+var (
+	repoRoot       string
+	binDir         string
+	riskServiceBin string
+	riskReplayBin  string
+	authzProbeBin  string
+)
+
+func TestMain(m *testing.M) {
+	root, err := findRepoRoot()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "locate repo root: %v\n", err)
+		os.Exit(1)
+	}
+	repoRoot = root
+	binDir = filepath.Join(repoRoot, ".verify", "e2e_bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "create e2e bin dir: %v\n", err)
+		os.Exit(1)
+	}
+
+	riskServiceBin = filepath.Join(binDir, "risk-service")
+	riskReplayBin = filepath.Join(binDir, "risk-replay")
+	authzProbeBin = filepath.Join(binDir, "authz-probe")
+
+	builds := []struct {
+		out string
+		pkg string
+	}{
+		{out: riskServiceBin, pkg: "./cmd/risk-service"},
+		{out: riskReplayBin, pkg: "./cmd/risk-replay"},
+		{out: authzProbeBin, pkg: "./cmd/authz-probe"},
+	}
+	for _, b := range builds {
+		cmd := exec.Command("go", "build", "-o", b.out, b.pkg)
+		cmd.Dir = repoRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "build %s failed: %v\n%s\n", b.pkg, err, string(out))
+			_ = os.RemoveAll(binDir)
+			os.Exit(1)
+		}
+	}
+
+	code := m.Run()
+	_ = os.RemoveAll(binDir)
+	os.Exit(code)
+}
+
+func findRepoRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("go.mod not found")
+		}
+		dir = parent
+	}
+}
+
+func reserveLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+type runningService struct {
+	addr   string
+	base   string
+	cmd    *exec.Cmd
+	logs   *bytes.Buffer
+	logMu  sync.Mutex
+	exited chan error
+}
+
+type lockedBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func startRiskService(t *testing.T, extraArgs ...string) *runningService {
+	t.Helper()
+	addr := reserveLoopbackAddr(t)
+	hasRulesDir := false
+	for _, a := range extraArgs {
+		if strings.HasPrefix(a, "-rules-dir") || strings.HasPrefix(a, "--rules-dir") {
+			hasRulesDir = true
+			break
+		}
+	}
+	args := []string{"-addr=" + addr}
+	if !hasRulesDir {
+		args = append(args, "-rules-dir="+filepath.Join(repoRoot, "configs", "rules"))
+	}
+	args = append(args, extraArgs...)
+
+	rs := &runningService{
+		addr:   addr,
+		base:   "http://" + addr,
+		logs:   &bytes.Buffer{},
+		exited: make(chan error, 1),
+	}
+	cmd := exec.Command(riskServiceBin, args...)
+	cmd.Dir = repoRoot
+	lw := lockedBuffer{mu: &rs.logMu, buf: rs.logs}
+	cmd.Stdout = lw
+	cmd.Stderr = lw
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start risk-service: %v", err)
+	}
+	rs.cmd = cmd
+	go func() {
+		rs.exited <- cmd.Wait()
+	}()
+
+	t.Cleanup(func() {
+		rs.stop(t)
+	})
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-rs.exited:
+			rs.exited <- err
+			t.Fatalf("risk-service exited early (%v):\n%s", err, rs.logOutput())
+		default:
+		}
+		resp, err := client.Get(rs.base + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return rs
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("risk-service did not become ready:\n%s", rs.logOutput())
+	return nil
+}
+
+func (rs *runningService) logOutput() string {
+	rs.logMu.Lock()
+	defer rs.logMu.Unlock()
+	return rs.logs.String()
+}
+
+func (rs *runningService) stop(t *testing.T) {
+	t.Helper()
+	if rs == nil || rs.cmd == nil || rs.cmd.Process == nil {
+		return
+	}
+	select {
+	case <-rs.exited:
+		return
+	default:
+	}
+	_ = rs.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-rs.exited:
+	case <-time.After(5 * time.Second):
+		_ = rs.cmd.Process.Kill()
+		<-rs.exited
+	}
+}
+
+func (rs *runningService) terminateAndWait(t *testing.T) {
+	t.Helper()
+	if err := rs.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case err := <-rs.exited:
+		if err != nil {
+			t.Fatalf("risk-service clean exit failed: %v\n%s", err, rs.logOutput())
+		}
+	case <-time.After(5 * time.Second):
+		_ = rs.cmd.Process.Kill()
+		t.Fatalf("risk-service did not exit within 5s:\n%s", rs.logOutput())
+	}
+	rs.cmd = nil
+}
+
+type evaluateResp struct {
+	DecisionID     string `json:"decisionId"`
+	Effect         string `json:"effect"`
+	ReasonCategory string `json:"reasonCategory"`
+	TTLSec         int    `json:"ttlSec"`
+	Challenge      *struct {
+		Type         string   `json:"type"`
+		Method       string   `json:"method"`
+		Alternatives []string `json:"alternatives"`
+	} `json:"challenge"`
+	Obligations []string `json:"obligations"`
+	Degraded    bool     `json:"degraded"`
+	EvaluatedAt string   `json:"evaluatedAt"`
+}
+
+func postEvaluate(t *testing.T, baseURL string, body map[string]any) (int, []byte, evaluateResp) {
+	t.Helper()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(baseURL+"/v1/risk/evaluate", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /v1/risk/evaluate: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read evaluate body: %v", err)
+	}
+	var parsed evaluateResp
+	if resp.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("decode evaluate json (%s): %v", string(raw), err)
+		}
+	}
+	return resp.StatusCode, raw, parsed
+}
+
+func getMetrics(t *testing.T, baseURL string) string {
+	t.Helper()
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	return string(raw)
+}
+
+func assertNoWireLeakage(t *testing.T, raw []byte, forbidden ...string) {
+	t.Helper()
+	s := string(raw)
+	for _, token := range forbidden {
+		if strings.Contains(s, token) {
+			t.Fatalf("wire response leaked forbidden token %q: %s", token, s)
+		}
+	}
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func copyRulesDir(t *testing.T, dst string) {
+	t.Helper()
+	src := filepath.Join(repoRoot, "configs", "rules")
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatalf("read rules dir: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(src, e.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", e.Name(), err)
+		}
+		if err := os.WriteFile(filepath.Join(dst, e.Name()), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", e.Name(), err)
+		}
+	}
+}
+
+type fakeRESPServer struct {
+	ln       net.Listener
+	password string
+	failMode atomic.Bool
+	evalVal  atomic.Int64
+	wg       sync.WaitGroup
+}
+
+func startFakeRESPServer(t *testing.T, password string, defaultEvalVal int64) *fakeRESPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake redis: %v", err)
+	}
+	s := &fakeRESPServer{ln: ln, password: password}
+	s.evalVal.Store(defaultEvalVal)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.wg.Add(1)
+			go func(c net.Conn) {
+				defer s.wg.Done()
+				defer c.Close()
+				s.serveConn(c)
+			}(conn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.wg.Wait()
+	})
+	return s
+}
+
+func (s *fakeRESPServer) Addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *fakeRESPServer) serveConn(c net.Conn) {
+	r := bufio.NewReader(c)
+	w := bufio.NewWriter(c)
+	for {
+		args, err := readRESPCommand(r)
+		if err != nil || len(args) == 0 {
+			return
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "AUTH":
+			if len(args) < 2 || args[1] != s.password {
+				_, _ = w.WriteString("-ERR invalid password\r\n")
+			} else {
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "PING":
+			if s.failMode.Load() {
+				_, _ = w.WriteString("-ERR injected failure\r\n")
+			} else {
+				_, _ = w.WriteString("+PONG\r\n")
+			}
+		case "EVAL":
+			if s.failMode.Load() {
+				_, _ = w.WriteString("-ERR injected redis failure\r\n")
+			} else {
+				val := s.evalVal.Load()
+				if len(args) >= 4 {
+					key := args[3]
+					switch {
+					case strings.Contains(key, "login_fail_accounts_ip24"):
+						val = 20
+					case strings.Contains(key, "did_account_cnt_7d"):
+						val = 3
+					}
+				}
+				_, _ = fmt.Fprintf(w, ":%d\r\n", val)
+			}
+		default:
+			_, _ = w.WriteString("-ERR unsupported command\r\n")
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func readRESPCommand(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("expected array, got %q", line)
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil || n < 0 {
+		return nil, fmt.Errorf("invalid array length %q", line)
+	}
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		hdr = strings.TrimRight(hdr, "\r\n")
+		if !strings.HasPrefix(hdr, "$") {
+			return nil, fmt.Errorf("expected bulk string, got %q", hdr)
+		}
+		sz, err := strconv.Atoi(hdr[1:])
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("invalid bulk length %q", hdr)
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args = append(args, string(buf[:sz]))
+	}
+	return args, nil
+}
+
+func TestE2E_LiveRedisFeatureFetchAndDegradeTransition(t *testing.T) {
+	redisSrv := startFakeRESPServer(t, "e2e-redis-pass", 20)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	srv := startRiskService(t,
+		"-redis-addr="+redisSrv.Addr(),
+		"-redis-password=e2e-redis-pass",
+		"-audit-jsonl="+auditPath,
+	)
+
+	status, raw, resp := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-redis-1",
+		"subjectType": "user",
+		"subjectId":   "u_redis_1",
+		"tenantId":    "t_redis",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-redis-1",
+		"payload":     map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       4,
+			"asn_type":                 "broadband",
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", status, string(raw))
+	}
+	if resp.Effect != "REJECT" || resp.Degraded {
+		t.Fatalf("expected REJECT non-degraded, got %+v", resp)
+	}
+	assertNoWireLeakage(t, raw, "score", "hits", "R-01", "featureSnapshot", "cohort", "shadow", "tenantTier")
+
+	redisSrv.failMode.Store(true)
+
+	status, raw, sensitiveResp := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-redis-deg-sens",
+		"subjectType": "user",
+		"subjectId":   "u_redis_deg_1",
+		"tenantId":    "t_redis",
+		"action":      "auth.recovery",
+		"eventType":   "auth.recovery",
+		"sid":         "sid-redis-deg-1",
+		"payload":     map[string]any{},
+		"features":    map[string]any{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on degraded sensitive action, got %d: %s", status, string(raw))
+	}
+	if sensitiveResp.Effect != "REJECT" || !sensitiveResp.Degraded {
+		t.Fatalf("expected fail-closed REJECT degraded=true, got %+v", sensitiveResp)
+	}
+
+	status, raw, entryResp := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-redis-deg-entry",
+		"subjectType": "user",
+		"subjectId":   "u_redis_deg_2",
+		"tenantId":    "t_redis",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-redis-deg-2",
+		"payload":     map[string]any{"result": "fail"},
+		"features":    map[string]any{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 on degraded entry action, got %d: %s", status, string(raw))
+	}
+	if entryResp.Effect != "CHALLENGE" || !entryResp.Degraded {
+		t.Fatalf("expected CHALLENGE degraded=true, got %+v", entryResp)
+	}
+	if !containsString(entryResp.Obligations, "force_mfa") {
+		t.Fatalf("expected obligations to contain force_mfa, got %v", entryResp.Obligations)
+	}
+
+	metrics := getMetrics(t, srv.base)
+	if !strings.Contains(metrics, `risk_feature_fetch_total{source="redis",outcome="hit"} 1`) {
+		t.Fatalf("missing redis hit metric in:\n%s", metrics)
+	}
+	if !strings.Contains(metrics, `risk_feature_fetch_total{source="redis",outcome="error"}`) {
+		t.Fatalf("missing redis error metric in:\n%s", metrics)
+	}
+}
+
+func TestE2E_MultiTenantProInstallerLayering(t *testing.T) {
+	srv := startRiskService(t)
+
+	burstFeatures := map[string]any{
+		"login_fail_accounts_ip24": 20,
+		"did_account_cnt_7d":       3,
+		"asn_type":                 "broadband",
+	}
+
+	_, rawDefault, respDefault := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-mt-default",
+		"subjectType": "user",
+		"subjectId":   "u_mt_1",
+		"tenantId":    "t_c_1",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-mt-1",
+		"payload":     map[string]any{"result": "fail"},
+		"features":    burstFeatures,
+	})
+	if respDefault.Effect != "REJECT" {
+		t.Fatalf("expected default tier REJECT, got %s", respDefault.Effect)
+	}
+	assertNoWireLeakage(t, rawDefault, "tenantTier", "R-01-PRO", "score", "hits")
+
+	_, _, respConsumer := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-mt-consumer",
+		"subjectType": "user",
+		"subjectId":   "u_mt_2",
+		"tenantId":    "t_c_2",
+		"tenantTier":  "consumer",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-mt-2",
+		"payload":     map[string]any{"result": "fail"},
+		"features":    burstFeatures,
+	})
+	if respConsumer.Effect != "REJECT" {
+		t.Fatalf("expected consumer tier REJECT, got %s", respConsumer.Effect)
+	}
+
+	_, rawProPass, respProPass := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-mt-pro-pass",
+		"subjectType": "user",
+		"subjectId":   "u_mt_3",
+		"tenantId":    "t_pro_1",
+		"tenantTier":  "pro_installer",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-mt-3",
+		"payload":     map[string]any{"result": "fail"},
+		"features":    burstFeatures,
+	})
+	if respProPass.Effect != "PASS" {
+		t.Fatalf("expected pro_installer normal burst PASS, got %s", respProPass.Effect)
+	}
+	assertNoWireLeakage(t, rawProPass, "tenantTier", "R-01-PRO", "score", "hits")
+
+	_, rawProHit, respProHit := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "req-mt-pro-hit",
+		"subjectType": "user",
+		"subjectId":   "u_mt_4",
+		"tenantId":    "t_pro_1",
+		"tenantTier":  "pro_installer",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-mt-4",
+		"payload":     map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       12,
+			"asn_type":                 "broadband",
+		},
+	})
+	if respProHit.Effect != "CHALLENGE" {
+		t.Fatalf("expected pro_installer high burst CHALLENGE, got %s", respProHit.Effect)
+	}
+	if respProHit.Challenge == nil ||
+		!containsString(respProHit.Challenge.Alternatives, "passkey") ||
+		!containsString(respProHit.Challenge.Alternatives, "totp") {
+		t.Fatalf("expected challenge alternatives to include passkey and totp, got %+v", respProHit.Challenge)
+	}
+	assertNoWireLeakage(t, rawProHit, "tenantTier", "R-01-PRO", "score", "hits")
+}
+
+func TestE2E_PolicyShadowCanaryAndSIGHUPHotReload(t *testing.T) {
+	primaryDir := t.TempDir()
+	candDir := t.TempDir()
+	copyRulesDir(t, primaryDir)
+	copyRulesDir(t, candDir)
+
+	candR01Path := filepath.Join(candDir, "R-01.yaml")
+	candR01Raw, err := os.ReadFile(candR01Path)
+	if err != nil {
+		t.Fatalf("read candidate R-01.yaml: %v", err)
+	}
+	tweaked := strings.Replace(string(candR01Raw), "decision: REJECT", "decision: CHALLENGE", 1)
+	tweaked = strings.ReplaceAll(tweaked, "expect: REJECT", "expect: CHALLENGE")
+	if err := os.WriteFile(candR01Path, []byte(tweaked), 0o644); err != nil {
+		t.Fatalf("write tweaked candidate R-01.yaml: %v", err)
+	}
+
+	shadowSrv := startRiskService(t,
+		"-rules-dir="+primaryDir,
+		"-candidate-rules-dir="+candDir,
+		"-candidate-version=v1-shadow",
+		"-routing-mode=shadow",
+	)
+
+	r01Req := map[string]any{
+		"requestId":   "req-shadow-1",
+		"subjectType": "user",
+		"subjectId":   "u_shadow_1",
+		"tenantId":    "t_shadow",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-shadow-1",
+		"payload":     map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       4,
+			"asn_type":                 "broadband",
+		},
+	}
+
+	_, _, resp := postEvaluate(t, shadowSrv.base, r01Req)
+	if resp.Effect != "REJECT" {
+		t.Fatalf("expected live shadow-mode decision REJECT, got %s", resp.Effect)
+	}
+
+	metrics := getMetrics(t, shadowSrv.base)
+	for _, want := range []string{
+		`risk_policy_route_total{cohort="primary"`,
+		`risk_shadow_eval_total{outcome="diff"`,
+		`risk_shadow_diff_total{from="REJECT",to="CHALLENGE"`,
+		`risk_rule_eval_total{rule_id="R-01",outcome="hit"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected metrics to contain %q, got:\n%s", want, metrics)
+		}
+	}
+
+	primaryR01Path := filepath.Join(primaryDir, "R-01.yaml")
+	validR01, err := os.ReadFile(primaryR01Path)
+	if err != nil {
+		t.Fatalf("read primary R-01.yaml: %v", err)
+	}
+	if err := os.WriteFile(primaryR01Path, []byte("id: R-01\nexpr: \"login_fail_accounts_ip24 >= 5\"\n"), 0o644); err != nil {
+		t.Fatalf("corrupt primary R-01.yaml: %v", err)
+	}
+	if err := shadowSrv.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP (corrupt): %v", err)
+	}
+	waitForMetric(t, shadowSrv.base, `risk_policy_reload_total{outcome="rejected"} 1`)
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	readyResp, err := client.Get(shadowSrv.base + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz after rejected reload: %v", err)
+	}
+	_ = readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /readyz 200 after rejected reload, got %d", readyResp.StatusCode)
+	}
+
+	_, _, afterRejectResp := postEvaluate(t, shadowSrv.base, r01Req)
+	if afterRejectResp.Effect != "REJECT" {
+		t.Fatalf("expected previous snapshot REJECT after rejected reload, got %s", afterRejectResp.Effect)
+	}
+
+	if err := os.WriteFile(primaryR01Path, validR01, 0o644); err != nil {
+		t.Fatalf("restore primary R-01.yaml: %v", err)
+	}
+	if err := shadowSrv.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP (restore): %v", err)
+	}
+	waitForMetric(t, shadowSrv.base, `risk_policy_reload_total{outcome="success"} 1`)
+
+	canarySrv := startRiskService(t,
+		"-rules-dir="+primaryDir,
+		"-candidate-rules-dir="+candDir,
+		"-candidate-version=v1-canary",
+		"-routing-mode=canary",
+		"-canary-pct=50",
+	)
+
+	seenEffects := make(map[string]bool)
+	for i := 0; i < 12; i++ {
+		subject := fmt.Sprintf("u_canary_%d", i)
+		var firstEffect string
+		for attempt := 0; attempt < 3; attempt++ {
+			_, _, cResp := postEvaluate(t, canarySrv.base, map[string]any{
+				"requestId":   fmt.Sprintf("req-canary-%d-%d", i, attempt),
+				"subjectType": "user",
+				"subjectId":   subject,
+				"tenantId":    "t_canary",
+				"action":      "auth.login",
+				"eventType":   "auth.login",
+				"sid":         fmt.Sprintf("sid-canary-%d", i),
+				"payload":     map[string]any{"result": "fail"},
+				"features": map[string]any{
+					"login_fail_accounts_ip24": 20,
+					"did_account_cnt_7d":       4,
+					"asn_type":                 "broadband",
+				},
+			})
+			if attempt == 0 {
+				firstEffect = cResp.Effect
+			} else if cResp.Effect != firstEffect {
+				t.Fatalf("non-deterministic canary effect for %s: first=%s retry=%s", subject, firstEffect, cResp.Effect)
+			}
+			seenEffects[cResp.Effect] = true
+		}
+	}
+	if !seenEffects["REJECT"] || !seenEffects["CHALLENGE"] {
+		t.Fatalf("expected 50%% canary to exercise both primary (REJECT) and canary (CHALLENGE), got %v", seenEffects)
+	}
+}
+
+func waitForMetric(t *testing.T, baseURL, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(getMetrics(t, baseURL), substr) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for metric %q; latest:\n%s", substr, getMetrics(t, baseURL))
+}
+
+func TestE2E_IdempotencyAndSingleDecisionReplay(t *testing.T) {
+	srv := startRiskService(t)
+
+	reqBody := map[string]any{
+		"requestId":      "req-idem-1",
+		"idempotencyKey": "idem-e2e-key-1",
+		"subjectType":    "user",
+		"subjectId":      "u_idem_1",
+		"tenantId":       "t_idem",
+		"action":         "auth.login",
+		"eventType":      "auth.login",
+		"sid":            "sid-idem-1",
+		"payload":        map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       3,
+			"asn_type":                 "broadband",
+		},
+	}
+
+	_, _, first := postEvaluate(t, srv.base, reqBody)
+	_, _, second := postEvaluate(t, srv.base, reqBody)
+	if first.DecisionID == "" || first.DecisionID != second.DecisionID {
+		t.Fatalf("expected identical decisionId, got first=%q second=%q", first.DecisionID, second.DecisionID)
+	}
+	if first.Effect != "REJECT" || second.Effect != first.Effect {
+		t.Fatalf("expected identical REJECT effect, got first=%q second=%q", first.Effect, second.Effect)
+	}
+
+	replayPayload, _ := json.Marshal(map[string]string{"decisionId": first.DecisionID})
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(srv.base+"/v1/risk/replay", "application/json", bytes.NewReader(replayPayload))
+	if err != nil {
+		t.Fatalf("POST /v1/risk/replay: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on replay, got %d: %s", resp.StatusCode, string(raw))
+	}
+	var replayOut struct {
+		Consistent bool `json:"consistent"`
+		Replayed   struct {
+			Effect string `json:"effect"`
+		} `json:"replayed"`
+	}
+	if err := json.Unmarshal(raw, &replayOut); err != nil {
+		t.Fatalf("decode replay json: %v", err)
+	}
+	if !replayOut.Consistent || replayOut.Replayed.Effect != first.Effect {
+		t.Fatalf("expected consistent replay matching %s, got %+v", first.Effect, replayOut)
+	}
+}
+
+func TestE2E_SSFSignalPushDelivery(t *testing.T) {
+	secret := "e2e-ssf-hmac-secret"
+	issuer := "https://idp.e2e.local"
+	audience := "https://risk.e2e.local/v1/signals/ssf"
+
+	srv := startRiskService(t,
+		"-ssf-hmac-secret="+secret,
+		"-ssf-issuers="+issuer,
+		"-ssf-audience="+audience,
+	)
+
+	token, err := ssf.SignHS256(ssf.SETClaims{
+		Iss: issuer,
+		Iat: time.Now().Unix(),
+		Jti: "jti-e2e-1",
+		Aud: ssf.Audience{audience},
+		SubID: &ssf.SubjectID{
+			Format: "opaque",
+			ID:     "u_ssf_1",
+		},
+		Events: map[string]map[string]any{
+			ssf.EventSessionRevoked: {
+				"reason": "e2e_test_revocation",
+			},
+		},
+	}, []byte(secret))
+	if err != nil {
+		t.Fatalf("sign SET: %v", err)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	postSET := func(contentType, body string) (int, []byte) {
+		req, err := http.NewRequest(http.MethodPost, srv.base+"/v1/signals/ssf", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new ssf request: %v", err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/signals/ssf: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	code, body := postSET("application/secevent+jwt", token)
+	if code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid SET, got %d: %s", code, string(body))
+	}
+
+	code, body = postSET("application/secevent+jwt", token)
+	if code != http.StatusAccepted {
+		t.Fatalf("expected 202 for duplicate SET, got %d: %s", code, string(body))
+	}
+	metrics := getMetrics(t, srv.base)
+	if !strings.Contains(metrics, `risk_ssf_signals_total{event_type="session-revoked",outcome="duplicate"} 1`) {
+		t.Fatalf("expected duplicate SSF metric, got:\n%s", metrics)
+	}
+
+	tampered := token[:len(token)-1] + "A"
+	if tampered == token {
+		tampered = token[:len(token)-1] + "B"
+	}
+	code, body = postSET("application/secevent+jwt", tampered)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for tampered SET, got %d: %s", code, string(body))
+	}
+	var derr struct {
+		Err string `json:"err"`
+	}
+	if err := json.Unmarshal(body, &derr); err != nil || derr.Err != "authentication_failed" {
+		t.Fatalf("expected authentication_failed, got %s", string(body))
+	}
+
+	code, body = postSET("application/json", token)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong content-type, got %d: %s", code, string(body))
+	}
+	derr.Err = ""
+	if err := json.Unmarshal(body, &derr); err != nil || derr.Err != "invalid_request" {
+		t.Fatalf("expected invalid_request, got %s", string(body))
+	}
+}
+
+func TestE2E_AuditJSONLToRiskReplayCLIGate(t *testing.T) {
+	tmpDir := t.TempDir()
+	auditPath := filepath.Join(tmpDir, "decisions.jsonl")
+	srv := startRiskService(t, "-audit-jsonl="+auditPath)
+
+	requests := []map[string]any{
+		{
+			"requestId":   "req-aud-r01",
+			"subjectType": "user",
+			"subjectId":   "u_aud_1",
+			"tenantId":    "t_c",
+			"action":      "auth.login",
+			"eventType":   "auth.login",
+			"sid":         "sid-aud-1",
+			"payload":     map[string]any{"result": "fail"},
+			"features": map[string]any{
+				"login_fail_accounts_ip24": 20,
+				"did_account_cnt_7d":       3,
+				"asn_type":                 "broadband",
+			},
+		},
+		{
+			"requestId":   "req-aud-r01-pro",
+			"subjectType": "user",
+			"subjectId":   "u_aud_2",
+			"tenantId":    "t_pro",
+			"tenantTier":  "pro_installer",
+			"action":      "auth.login",
+			"eventType":   "auth.login",
+			"sid":         "sid-aud-2",
+			"payload":     map[string]any{"result": "fail"},
+			"features": map[string]any{
+				"login_fail_accounts_ip24": 20,
+				"did_account_cnt_7d":       3,
+				"asn_type":                 "broadband",
+			},
+		},
+		{
+			"requestId":   "req-aud-r05",
+			"subjectType": "user",
+			"subjectId":   "u_aud_3",
+			"tenantId":    "t_c",
+			"action":      "session.refresh",
+			"eventType":   "session.refresh",
+			"sid":         "sid-aud-3",
+			"payload":     map[string]any{},
+			"features": map[string]any{
+				"dbsc_bound":             false,
+				"session_ip_asn_changed": true,
+				"session_ja4_changed":    true,
+			},
+		},
+		{
+			"requestId":   "req-aud-r06",
+			"subjectType": "user",
+			"subjectId":   "u_aud_4",
+			"tenantId":    "t_c",
+			"action":      "oauth.consent",
+			"eventType":   "oauth.consent",
+			"sid":         "sid-aud-4",
+			"payload":     map[string]any{},
+			"features": map[string]any{
+				"oauth_device_code_flow": true,
+				"oauth_app_verified":     false,
+				"oauth_high_priv_scope":  true,
+			},
+		},
+	}
+	for _, r := range requests {
+		status, raw, _ := postEvaluate(t, srv.base, r)
+		if status != http.StatusOK {
+			t.Fatalf("evaluate failed (%d): %s", status, string(raw))
+		}
+	}
+
+	srv.terminateAndWait(t)
+
+	rulesDir := filepath.Join(repoRoot, "configs", "rules")
+	out, err := exec.Command(riskReplayBin,
+		"-input", auditPath,
+		"-baseline", rulesDir,
+		"-candidate", rulesDir,
+		"-format", "json",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("risk-replay same-rules failed: %v\n%s", err, string(out))
+	}
+	var report struct {
+		Total         int  `json:"total"`
+		Changed       int  `json:"changed"`
+		Deterministic bool `json:"deterministic"`
+		GatePassed    bool `json:"gatePassed"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		t.Fatalf("decode risk-replay json: %v\n%s", err, string(out))
+	}
+	if report.Total != 4 || report.Changed != 0 || !report.Deterministic || !report.GatePassed {
+		t.Fatalf("unexpected same-rules replay report: %+v", report)
+	}
+
+	stricterCandDir := filepath.Join(tmpDir, "stricter_candidate")
+	if err := os.MkdirAll(stricterCandDir, 0o755); err != nil {
+		t.Fatalf("mkdir stricter candidate dir: %v", err)
+	}
+	copyRulesDir(t, stricterCandDir)
+	proPath := filepath.Join(stricterCandDir, "R-01-PRO.yaml")
+	proRaw, err := os.ReadFile(proPath)
+	if err != nil {
+		t.Fatalf("read R-01-PRO.yaml: %v", err)
+	}
+	stricter := strings.Replace(string(proRaw), "jgte(did_account_cnt_7d, 10)", "jgte(did_account_cnt_7d, 2)", 1)
+	stricter = strings.Replace(stricter, "did_account_cnt_7d: 3", "did_account_cnt_7d: 1", 1)
+	stricter = strings.Replace(stricter, "did_account_cnt_7d: 10", "did_account_cnt_7d: 2", 1)
+	if err := os.WriteFile(proPath, []byte(stricter), 0o644); err != nil {
+		t.Fatalf("write stricter R-01-PRO.yaml: %v", err)
+	}
+
+	cmdViol := exec.Command(riskReplayBin,
+		"-input", auditPath,
+		"-baseline", rulesDir,
+		"-candidate", stricterCandDir,
+		"-max-new-challenge-rate", "0.001",
+		"-format", "json",
+	)
+	violOut, violErr := cmdViol.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(violErr, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected risk-replay exit 1 on gate violation, got err=%v\n%s", violErr, string(violOut))
+	}
+
+	cmdMissing := exec.Command(riskReplayBin,
+		"-input", filepath.Join(tmpDir, "does-not-exist.jsonl"),
+		"-baseline", rulesDir,
+		"-candidate", rulesDir,
+	)
+	_, missingErr := cmdMissing.CombinedOutput()
+	if !errors.As(missingErr, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("expected risk-replay exit 2 on missing input, got err=%v", missingErr)
+	}
+}
+
+func TestE2E_AuthzProbeCLIDemo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, authzProbeBin, "--demo")
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected authz-probe --demo exit 1, got err=%v\n%s", err, string(out))
+	}
+	text := string(out)
+	if !strings.Contains(text, "VULNERABLE") || !strings.Contains(text, "EXISTENCE_LEAK") {
+		t.Fatalf("expected demo findings in output, got:\n%s", text)
+	}
+}
+
+func TestE2E_PostLoginDefenseAndFallbackSemantics(t *testing.T) {
+	srv := startRiskService(t)
+
+	cases := []struct {
+		name               string
+		req                map[string]any
+		wantEffect         string
+		wantObligation     string
+	}{
+		{
+			name: "R-05_session_refresh",
+			req: map[string]any{
+				"requestId":   "req-pl-r05",
+				"subjectType": "user",
+				"subjectId":   "u_pl_1",
+				"tenantId":    "t_pl",
+				"action":      "session.refresh",
+				"eventType":   "session.refresh",
+				"sid":         "sid-pl-1",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"dbsc_bound":             false,
+					"session_ip_asn_changed": true,
+					"session_ja4_changed":    true,
+				},
+			},
+			wantEffect: "REJECT",
+		},
+		{
+			name: "R-06_oauth_consent",
+			req: map[string]any{
+				"requestId":   "req-pl-r06",
+				"subjectType": "user",
+				"subjectId":   "u_pl_2",
+				"tenantId":    "t_pl",
+				"action":      "oauth.consent",
+				"eventType":   "oauth.consent",
+				"sid":         "sid-pl-2",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"oauth_device_code_flow": true,
+					"oauth_app_verified":     false,
+					"oauth_high_priv_scope":  true,
+				},
+			},
+			wantEffect: "REJECT",
+		},
+		{
+			name: "R-07_auth_recovery",
+			req: map[string]any{
+				"requestId":   "req-pl-r07",
+				"subjectType": "user",
+				"subjectId":   "u_pl_3",
+				"tenantId":    "t_pl",
+				"action":      "auth.recovery",
+				"eventType":   "auth.recovery",
+				"sid":         "sid-pl-3",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"recovery_aal_downgraded": true,
+					"account_aal":             "AAL3",
+				},
+			},
+			wantEffect: "REJECT",
+		},
+		{
+			name: "R-08_agent_tool_call",
+			req: map[string]any{
+				"requestId":   "req-pl-r08",
+				"subjectType": "agent",
+				"subjectId":   "agent_1",
+				"tenantId":    "t_pl",
+				"action":      "agent.tool_call",
+				"eventType":   "agent.tool_call",
+				"sid":         "sid-pl-4",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"agent_sensitive_tool":   true,
+					"dpop_bound":             false,
+					"agent_tool_call_cnt_1m": 1,
+				},
+			},
+			wantEffect: "CHALLENGE",
+		},
+		{
+			name: "FallbackDefault_dbsc_bound_omitted",
+			req: map[string]any{
+				"requestId":   "req-pl-fb-default",
+				"subjectType": "user",
+				"subjectId":   "u_pl_5",
+				"tenantId":    "t_pl",
+				"action":      "session.refresh",
+				"eventType":   "session.refresh",
+				"sid":         "sid-pl-5",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"session_ip_asn_changed": true,
+					"session_ja4_changed":    true,
+				},
+			},
+			wantEffect: "REJECT",
+		},
+		{
+			name: "FallbackChallenge_login_fail_accounts_ip24_omitted",
+			req: map[string]any{
+				"requestId":   "req-pl-fb-challenge",
+				"subjectType": "user",
+				"subjectId":   "u_pl_6",
+				"tenantId":    "t_pl",
+				"action":      "auth.login",
+				"eventType":   "auth.login",
+				"sid":         "sid-pl-6",
+				"payload":     map[string]any{"result": "fail"},
+				"features": map[string]any{
+					"did_account_cnt_7d": 1,
+					"asn_type":           "broadband",
+				},
+			},
+			wantEffect:     "CHALLENGE",
+			wantObligation: "feature_fallback_challenge",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw, resp := postEvaluate(t, srv.base, tc.req)
+			if status != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", status, string(raw))
+			}
+			if resp.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (raw=%s)", tc.wantEffect, resp.Effect, string(raw))
+			}
+			if tc.wantObligation != "" && !containsString(resp.Obligations, tc.wantObligation) {
+				t.Fatalf("expected obligation %q, got %v", tc.wantObligation, resp.Obligations)
+			}
+		})
+	}
+}
