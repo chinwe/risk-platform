@@ -119,8 +119,44 @@ d = json.loads(open(sys.argv[1]).read())
 assert d["consistent"] is True, f"replay inconsistent: {d}"
 PY
 
+SESSION_OUT="${EVIDENCE_DIR}/last_evaluate_r05.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r05","idempotencyKey":"verify-idem-r05","subjectType":"user","subjectId":"u_verify","tenantId":"t_A","action":"session.refresh","eventType":"session.refresh","sid":"sid-verify-r05","features":{"dbsc_bound":false,"session_ip_asn_changed":true,"session_ja4_changed":true}}' \
+  > "$SESSION_OUT"
+
+python3 - "$SESSION_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("score", "hits", "R-05", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "REJECT", f"expected REJECT for R-05, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"unexpected category for R-05: {d}"
+assert d["degraded"] is False
+PY
+
+OAUTH_OUT="${EVIDENCE_DIR}/last_evaluate_r06.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r06","idempotencyKey":"verify-idem-r06","subjectType":"user","subjectId":"u_verify","tenantId":"t_A","action":"oauth.consent","eventType":"oauth.consent","sid":"sid-verify-r06","features":{"oauth_device_code_flow":true,"oauth_app_verified":false,"oauth_high_priv_scope":true}}' \
+  > "$OAUTH_OUT"
+
+python3 - "$OAUTH_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("score", "hits", "R-06", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "REJECT", f"expected REJECT for R-06, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"unexpected category for R-06: {d}"
+assert d["degraded"] is False
+PY
+
 curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 GATE_HTTP="pass"
 
 echo "==> [5/5] drive real authz-probe --demo surface"

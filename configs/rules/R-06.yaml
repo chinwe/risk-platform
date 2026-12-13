@@ -1,0 +1,42 @@
+id: R-06
+name: OAUTH_DEVICE_CODE_PHISHING
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.2]
+desc: Device Code 与 OAuth 授权钓鱼：未认证应用在设备码流中申请高危权限
+
+when:
+  event: oauth.consent
+
+features:
+  - oauth_device_code_flow
+  - oauth_app_verified
+  - oauth_high_priv_scope
+
+expr: "oauth_device_code_flow and not oauth_app_verified and oauth_high_priv_scope"
+
+priority: 92
+score: 80
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - suspend_action: { action: oauth.consent, duration: 30m, scope: user }
+  - alert: { channel: security_oncall, level: P1, dedup: 10m }
+
+tests:
+  - name: 未认证应用通过 Device Code 申请高危权限
+    kind: hit
+    given: { oauth_device_code_flow: true, oauth_app_verified: false, oauth_high_priv_scope: true }
+    expect: REJECT
+  - name: 已认证应用在 Device Code 流中申请高危权限
+    kind: miss
+    given: { oauth_device_code_flow: true, oauth_app_verified: true, oauth_high_priv_scope: true }
+    expect: PASS
+  - name: 未认证应用仅申请低危权限
+    kind: boundary
+    given: { oauth_device_code_flow: true, oauth_app_verified: false, oauth_high_priv_scope: false }
+    expect: PASS

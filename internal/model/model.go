@@ -5,7 +5,6 @@ import (
 	"strings"
 )
 
-// Effect represents decision severity: PASS < CHALLENGE < REVIEW < REJECT.
 type Effect string
 
 const (
@@ -47,7 +46,6 @@ func StrongestEffect(a, b Effect) Effect {
 	return b
 }
 
-// RiskAction classifies business actions for fail-closed/fail-open degrade matrix lookup.
 type RiskAction string
 
 const (
@@ -63,8 +61,11 @@ func ClassifyAction(action string) RiskAction {
 	if a == "" {
 		return ActionWrite
 	}
-	if a == "auth.login" || a == "auth.mfa" || a == "auth.token.refresh" {
+	if a == "auth.login" || a == "auth.mfa" || a == "auth.token.refresh" || a == "session.refresh" {
 		return ActionEntry
+	}
+	if a == "auth.recovery" || a == "auth.mfa.reset" || a == "oauth.device_code" || a == "oauth.consent" || a == "agent.tool_call" {
+		return ActionSensitive
 	}
 	for _, kw := range []string{"export", "batch", "download", "cross_tenant", "share:create", "bulk", "dump"} {
 		if strings.Contains(a, kw) {
@@ -82,7 +83,6 @@ func ClassifyAction(action string) RiskAction {
 	return ActionWrite
 }
 
-// ReasonCategory is the only externalized risk explanation dimension (5 fixed enum values).
 type ReasonCategory string
 
 const (
@@ -153,14 +153,14 @@ func (v DecisionView) MarshalJSON() ([]byte, error) {
 }
 
 type Hit struct {
-	RuleID         string                   `json:"ruleId"`
-	RuleName       string                   `json:"ruleName"`
-	Version        int                      `json:"version"`
-	Effect         Effect                   `json:"effect"`
-	Score          int                      `json:"score"`
-	Category       ReasonCategory           `json:"category"`
-	Shadow         bool                     `json:"shadow"`
-	Actions        []map[string]any         `json:"actions,omitempty"`
+	RuleID   string           `json:"ruleId"`
+	RuleName string           `json:"ruleName"`
+	Version  int              `json:"version"`
+	Effect   Effect           `json:"effect"`
+	Score    int              `json:"score"`
+	Category ReasonCategory   `json:"category"`
+	Shadow   bool             `json:"shadow"`
+	Actions  []map[string]any `json:"actions,omitempty"`
 }
 
 type Skip struct {
@@ -176,7 +176,6 @@ type EvaluationResult struct {
 	Skips          []Skip         `json:"skips"`
 }
 
-// Decision is the full server-side audit/replay record (never returned to external callers).
 type Decision struct {
 	DecisionID      string           `json:"decisionId"`
 	RequestID       string           `json:"requestId"`

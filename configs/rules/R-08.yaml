@@ -1,0 +1,42 @@
+id: R-08
+name: AGENT_UNBOUND_SENSITIVE_CALL
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.4]
+desc: Agentic AI 未绑定 DPoP 或高频调用敏感工具，触发人工二次审批
+
+when:
+  event: agent.tool_call
+
+features:
+  - agent_sensitive_tool
+  - dpop_bound
+  - agent_tool_call_cnt_1m
+
+expr: "agent_sensitive_tool == true and (not dpop_bound or jgte(agent_tool_call_cnt_1m, 20))"
+
+priority: 85
+score: 65
+decision: CHALLENGE
+short_circuit: false
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: step_up_approval, ttl: 300 }
+  - alert: { channel: security_oncall, level: P2, dedup: 5m }
+
+tests:
+  - name: 未绑定 DPoP 调用敏感工具
+    kind: hit
+    given: { agent_sensitive_tool: true, dpop_bound: false, agent_tool_call_cnt_1m: 1 }
+    expect: CHALLENGE
+  - name: 已绑定 DPoP 且低频调用敏感工具
+    kind: miss
+    given: { agent_sensitive_tool: true, dpop_bound: true, agent_tool_call_cnt_1m: 5 }
+    expect: PASS
+  - name: 已绑定 DPoP 但 1 分钟调用次数达到 20 阈值
+    kind: boundary
+    given: { agent_sensitive_tool: true, dpop_bound: true, agent_tool_call_cnt_1m: 20 }
+    expect: CHALLENGE
