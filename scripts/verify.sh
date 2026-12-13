@@ -74,10 +74,26 @@ run_gate "live_http_surface" go build -o "${ROOT_DIR}/bin/risk-replay" ./cmd/ris
 LIVE_AUDIT_JSONL="${EVIDENCE_DIR}/live_audit.jsonl"
 rm -f "$LIVE_AUDIT_JSONL"
 
+SHADOW_CAND_DIR="${EVIDENCE_DIR}/candidate_rules"
+rm -rf "$SHADOW_CAND_DIR"
+mkdir -p "$SHADOW_CAND_DIR"
+cp "${ROOT_DIR}/configs/rules/"*.yaml "$SHADOW_CAND_DIR/"
+python3 - "${SHADOW_CAND_DIR}/R-01.yaml" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("decision: REJECT", "decision: CHALLENGE", 1)
+s = s.replace("expect: REJECT", "expect: CHALLENGE")
+open(p, "w").write(s)
+PY
+
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 "${ROOT_DIR}/bin/risk-service" \
   -addr="127.0.0.1:${PORT}" \
   -rules-dir="${ROOT_DIR}/configs/rules" \
+  -candidate-rules-dir="${SHADOW_CAND_DIR}" \
+  -candidate-version="v1-shadow" \
+  -routing-mode="shadow" \
   -ssf-hmac-secret="verify-ssf-secret" \
   -ssf-issuers="https://idp.example.com" \
   -audit-jsonl="${LIVE_AUDIT_JSONL}" \
@@ -109,7 +125,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 DECISION_ID="$(python3 - "$EVAL_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("score", "hits", "R-01", "featureSnapshot"):
+for forbidden in ("cohort", "shadow", "score", "hits", "R-01", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "REJECT", f"expected REJECT, got {d}"
@@ -139,7 +155,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 python3 - "$SESSION_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("score", "hits", "R-05", "featureSnapshot"):
+for forbidden in ("cohort", "shadow", "score", "hits", "R-05", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "REJECT", f"expected REJECT for R-05, got {d}"
@@ -156,7 +172,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 python3 - "$OAUTH_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("score", "hits", "R-06", "featureSnapshot"):
+for forbidden in ("cohort", "shadow", "score", "hits", "R-06", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "REJECT", f"expected REJECT for R-06, got {d}"
@@ -173,7 +189,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 python3 - "$FB_DEFAULT_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("score", "hits", "R-05", "featureSnapshot"):
+for forbidden in ("cohort", "shadow", "score", "hits", "R-05", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "REJECT", f"expected REJECT for R-05 fallback default, got {d}"
@@ -190,7 +206,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 python3 - "$FB_CHALLENGE_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("score", "hits", "R-01", "featureSnapshot"):
+for forbidden in ("cohort", "shadow", "score", "hits", "R-01", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "CHALLENGE", f"expected CHALLENGE for R-01 fallback challenge, got {d}"
@@ -250,11 +266,33 @@ d = json.loads(open(sys.argv[1]).read())
 assert d["err"] == "authentication_failed", f"expected authentication_failed, got {d}"
 PY
 
+kill -HUP "$SRV_PID"
+RELOADED=0
+for _ in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:${PORT}/metrics" | grep -q 'risk_policy_reload_total{outcome="success"} 1'; then
+    RELOADED=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$RELOADED" -ne 1 ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] SIGHUP policy reload did not record success=1" >&2
+  cat "${EVIDENCE_DIR}/risk-service.log" >&2
+  exit 1
+fi
+
+curl -fsS "http://127.0.0.1:${PORT}/readyz" >/dev/null
+
 curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_policy_route_total{cohort="primary"' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_shadow_eval_total{outcome="diff"' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_policy_reload_total{outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_metrics.txt" <<'PY'

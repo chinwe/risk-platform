@@ -86,6 +86,7 @@ type idempHold struct {
 
 type RiskDecideService struct {
 	engine   *engine.RuleEngine
+	router   *engine.PolicyRouter
 	features FeatureProvider
 	degrade  *degrade.StateMachine
 	store    DecisionStore
@@ -104,6 +105,7 @@ func NewRiskDecideService(eng *engine.RuleEngine, fp FeatureProvider, sm *degrad
 	}
 	return &RiskDecideService{
 		engine:   eng,
+		router:   engine.NewPolicyRouter(eng),
 		features: fp,
 		degrade:  sm,
 		store:    store,
@@ -113,6 +115,16 @@ func NewRiskDecideService(eng *engine.RuleEngine, fp FeatureProvider, sm *degrad
 
 func (s *RiskDecideService) Engine() *engine.RuleEngine {
 	return s.engine
+}
+
+func (s *RiskDecideService) Router() *engine.PolicyRouter {
+	return s.router
+}
+
+func (s *RiskDecideService) SetPolicyRouter(r *engine.PolicyRouter) {
+	if r != nil {
+		s.router = r
+	}
 }
 
 func (s *RiskDecideService) Store() DecisionStore {
@@ -126,7 +138,6 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	start := time.Now()
 	subject := model.Subject{Type: req.SubjectType, ID: req.SubjectID, TenantID: req.TenantID}
 
-	// Return first decision within 10m window without recomputing to prevent jitter probing.
 	if req.IdempotencyKey != "" {
 		s.idempMu.Lock()
 		if h, ok := s.idemp[req.IdempotencyKey]; ok && nowMs-h.atMs < IdempotencyTTLMs {
@@ -139,7 +150,6 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	decisionID := fmt.Sprintf("dec_%d_%d", nowMs, s.seq.Add(1))
 	evalAt := time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
 
-	// Never evaluate rules against untrusted/degraded features.
 	dState := s.degrade.State()
 	if dState.Degraded() {
 		return s.buildDegradedDecision(ctx, req, subject, decisionID, dState, nowMs, evalAt, start)
@@ -160,7 +170,7 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	if evType == "" {
 		evType = req.Action
 	}
-	res := s.engine.Evaluate(engine.EvalInput{
+	rr := s.router.Evaluate(engine.EvalInput{
 		EventType: evType,
 		Payload:   req.Payload,
 		SID:       req.SID,
@@ -170,7 +180,18 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		NowMillis: nowMs,
 	})
 
-	view := toWhitelistView(decisionID, res, false, evalAt)
+	view := toWhitelistView(decisionID, rr.Live, false, evalAt)
+
+	var shadowEval *model.ShadowEvaluation
+	if rr.Shadow != nil {
+		shadowEval = &model.ShadowEvaluation{
+			RuleSetVersion: rr.ShadowVersion,
+			Effect:         rr.Shadow.Effect,
+			Score:          rr.Shadow.Score,
+			ReasonCategory: rr.Shadow.ReasonCategory,
+			Diff:           rr.ShadowDiff,
+		}
+	}
 
 	_ = s.store.Save(ctx, model.Decision{
 		DecisionID:      decisionID,
@@ -178,9 +199,11 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		Subject:         subject,
 		Action:          req.Action,
 		EventType:       evType,
-		Result:          res,
-		RuleSetVersion:  s.engine.RuleSet().Version,
+		Result:          rr.Live,
+		RuleSetVersion:  rr.LiveVersion,
 		EngineVersion:   EngineVersion,
+		Cohort:          rr.Cohort,
+		Shadow:          shadowEval,
 		FeatureSnapshot: snap,
 		EventSnapshot: map[string]any{
 			"sid":     req.SID,

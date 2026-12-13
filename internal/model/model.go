@@ -178,20 +178,30 @@ type EvaluationResult struct {
 	Obligations    []string       `json:"obligations,omitempty"`
 }
 
+type ShadowEvaluation struct {
+	RuleSetVersion string         `json:"ruleSetVersion"`
+	Effect         Effect         `json:"effect"`
+	Score          int            `json:"score"`
+	ReasonCategory ReasonCategory `json:"reasonCategory"`
+	Diff           bool           `json:"diff"`
+}
+
 type Decision struct {
-	DecisionID      string           `json:"decisionId"`
-	RequestID       string           `json:"requestId"`
-	Subject         Subject          `json:"subject"`
-	Action          string           `json:"action"`
-	EventType       string           `json:"eventType"`
-	Result          EvaluationResult `json:"result"`
-	RuleSetVersion  string           `json:"ruleSetVersion"`
-	EngineVersion   string           `json:"engineVersion"`
-	FeatureSnapshot map[string]any   `json:"featureSnapshot"`
-	EventSnapshot   map[string]any   `json:"eventSnapshot"`
-	Degraded        bool             `json:"degraded"`
-	DegradeState    string           `json:"degradeState"`
-	LatencyMs       int64            `json:"latencyMs"`
-	DecidedAtMillis int64            `json:"decidedAtMillis"`
-	EvaluatedAt     string           `json:"evaluatedAt"`
+	DecisionID      string            `json:"decisionId"`
+	RequestID       string            `json:"requestId"`
+	Subject         Subject           `json:"subject"`
+	Action          string            `json:"action"`
+	EventType       string            `json:"eventType"`
+	Result          EvaluationResult  `json:"result"`
+	RuleSetVersion  string            `json:"ruleSetVersion"`
+	EngineVersion   string            `json:"engineVersion"`
+	Cohort          string            `json:"cohort,omitempty"`
+	Shadow          *ShadowEvaluation `json:"shadow,omitempty"`
+	FeatureSnapshot map[string]any    `json:"featureSnapshot"`
+	EventSnapshot   map[string]any    `json:"eventSnapshot"`
+	Degraded        bool              `json:"degraded"`
+	DegradeState    string            `json:"degradeState"`
+	LatencyMs       int64             `json:"latencyMs"`
+	DecidedAtMillis int64             `json:"decidedAtMillis"`
+	EvaluatedAt     string            `json:"evaluatedAt"`
 }

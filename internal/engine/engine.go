@@ -129,7 +129,16 @@ func (e *RuleEngine) PrometheusMetrics() string {
 }
 
 func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
-	rs := e.ruleSet.Load()
+	return e.evaluateWith(e.ruleSet.Load(), in, true)
+}
+
+func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool) model.EvaluationResult {
+	if rs == nil {
+		return model.EvaluationResult{
+			Effect:         model.EffectPass,
+			ReasonCategory: model.ReasonPolicy,
+		}
+	}
 	var whitelisted map[string]bool
 	if e.whitelist != nil {
 		whitelisted = e.whitelist(in.SubjectID, in.TenantID)
@@ -158,7 +167,9 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 			continue
 		}
 		if whitelisted[spec.ID] {
-			e.inc(e.skipCounters, spec.ID)
+			if recordCounters {
+				e.inc(e.skipCounters, spec.ID)
+			}
 			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "whitelisted"})
 			continue
 		}
@@ -168,7 +179,9 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 		if cr.Filter != nil {
 			ok, err := e.safeEval(cr.Filter, vars)
 			if err != nil {
-				e.inc(e.circuitCounters, spec.ID)
+				if recordCounters {
+					e.inc(e.circuitCounters, spec.ID)
+				}
 				skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "filter_circuit: " + err.Error()})
 				continue
 			}
@@ -196,7 +209,9 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 			}
 		}
 		if missingChallenge {
-			e.inc(e.fallbackCounters, spec.ID)
+			if recordCounters {
+				e.inc(e.fallbackCounters, spec.ID)
+			}
 			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "feature_missing_challenge"})
 			if spec.Status != "shadow" {
 				effect = model.StrongestEffect(effect, model.EffectChallenge)
@@ -205,27 +220,35 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 			continue
 		}
 		if missingPass {
-			e.inc(e.skipCounters, spec.ID)
+			if recordCounters {
+				e.inc(e.skipCounters, spec.ID)
+			}
 			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "feature_missing_pass"})
 			continue
 		}
 
 		matched, err := e.safeEval(cr.Expr, vars)
 		if err != nil {
-			e.inc(e.circuitCounters, spec.ID)
+			if recordCounters {
+				e.inc(e.circuitCounters, spec.ID)
+			}
 			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "expr_circuit: " + err.Error()})
 			continue
 		}
 		if !matched {
-			e.inc(e.missCounters, spec.ID)
+			if recordCounters {
+				e.inc(e.missCounters, spec.ID)
+			}
 			continue
 		}
 
 		isShadow := spec.Status == "shadow"
-		if isShadow {
-			e.inc(e.shadowCounters, spec.ID)
-		} else {
-			e.inc(e.hitCounters, spec.ID)
+		if recordCounters {
+			if isShadow {
+				e.inc(e.shadowCounters, spec.ID)
+			} else {
+				e.inc(e.hitCounters, spec.ID)
+			}
 		}
 
 		hit := model.Hit{
@@ -284,7 +307,6 @@ func buildEvalVars(features, payload, ctxMap map[string]any, sid, ruleID, tenant
 		ctxMap = map[string]any{}
 	}
 	vars := make(map[string]any, len(catalog.AllFeatures())+7)
-	// Initialize every known catalog feature to nil so CEL never throws missing-key errors
 	for k := range catalog.AllFeatures() {
 		vars[k] = nil
 	}

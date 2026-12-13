@@ -167,3 +167,109 @@ func TestDecisionViewChallengeAlternativesAndFallbackObligations(t *testing.T) {
 		}
 	}
 }
+
+func TestDecideServiceShadowAndCanaryRouting(t *testing.T) {
+	sandbox, err := engine.NewSafeExpressions(engine.StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := engine.NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	primarySpecs, err := engine.LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	primaryRS, err := compiler.CompileAll("v1-primary", primarySpecs)
+	if err != nil {
+		t.Fatalf("CompileAll primary: %v", err)
+	}
+
+	candSpecs := make([]engine.RuleSpec, len(primarySpecs))
+	copy(candSpecs, primarySpecs)
+	for i := range candSpecs {
+		if candSpecs[i].ID == "R-01" {
+			candSpecs[i].Decision = model.EffectChallenge
+			for j := range candSpecs[i].Tests {
+				if candSpecs[i].Tests[j].Expect == model.EffectReject {
+					candSpecs[i].Tests[j].Expect = model.EffectChallenge
+				}
+			}
+		}
+	}
+	candidateRS, err := compiler.CompileAll("v2-candidate", candSpecs)
+	if err != nil {
+		t.Fatalf("CompileAll candidate: %v", err)
+	}
+
+	eng := engine.NewRuleEngine(primaryRS, sandbox, nil)
+	sm := degrade.NewStateMachine(degrade.StandardPolicy())
+	store := NewMemoryDecisionStore()
+	svc := NewRiskDecideService(eng, StaticFeatureProvider{}, sm, store)
+
+	if err := svc.Router().Swap(&engine.PolicySnapshot{
+		Primary:   primaryRS,
+		Candidate: candidateRS,
+		Mode:      engine.ModeShadow,
+	}); err != nil {
+		t.Fatalf("Swap shadow: %v", err)
+	}
+
+	req := DecideRequest{
+		RequestID:   "req-shadow-1",
+		SubjectType: "user",
+		SubjectID:   "u_shadow",
+		TenantID:    "t_A",
+		Action:      "auth.login",
+		EventType:   "auth.login",
+		SID:         "sid-shadow-1",
+		Payload:     map[string]any{"result": "fail"},
+		Features: map[string]any{
+			"login_fail_accounts_ip24": 25,
+			"did_account_cnt_7d":       4,
+			"asn_type":                 "idc",
+		},
+	}
+
+	view := svc.Evaluate(context.Background(), req, 1000)
+	if view.Effect != model.EffectReject {
+		t.Fatalf("shadow mode must preserve primary REJECT, got %s", view.Effect)
+	}
+	raw, _ := json.Marshal(view)
+	for _, forbidden := range []string{"cohort", "shadow", "score", "hits", "ruleName", "featureSnapshot"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("DecisionView leaked %q: %s", forbidden, string(raw))
+		}
+	}
+
+	dec, ok := store.Get(context.Background(), view.DecisionID)
+	if !ok {
+		t.Fatalf("decision %s not found in store", view.DecisionID)
+	}
+	if dec.Cohort != "primary" || dec.RuleSetVersion != "v1-primary" {
+		t.Fatalf("unexpected stored decision routing metadata: cohort=%q version=%q", dec.Cohort, dec.RuleSetVersion)
+	}
+	if dec.Shadow == nil || dec.Shadow.RuleSetVersion != "v2-candidate" || dec.Shadow.Effect != model.EffectChallenge || !dec.Shadow.Diff {
+		t.Fatalf("unexpected stored shadow evaluation: %+v", dec.Shadow)
+	}
+
+	if err := svc.Router().Swap(&engine.PolicySnapshot{
+		Primary:           primaryRS,
+		Candidate:         candidateRS,
+		Mode:              engine.ModeCanary,
+		CanaryBasisPoints: 10000,
+	}); err != nil {
+		t.Fatalf("Swap canary 100%%: %v", err)
+	}
+
+	req.RequestID = "req-canary-1"
+	canaryView := svc.Evaluate(context.Background(), req, 2000)
+	if canaryView.Effect != model.EffectChallenge {
+		t.Fatalf("expected 100%% canary CHALLENGE, got %s", canaryView.Effect)
+	}
+	canaryDec, ok := store.Get(context.Background(), canaryView.DecisionID)
+	if !ok || canaryDec.Cohort != "canary" || canaryDec.RuleSetVersion != "v2-candidate" {
+		t.Fatalf("unexpected canary decision record: ok=%v dec=%+v", ok, canaryDec)
+	}
+}
