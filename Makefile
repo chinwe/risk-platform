@@ -1,13 +1,16 @@
-.PHONY: verify loop arch test e2e build run demo docker
+.PHONY: doctor verify loop arch test e2e build run demo docker
+
+doctor:
+	bash "$(CURDIR)/scripts/doctor.sh"
 
 verify:
-	bash scripts/verify.sh
+	bash "$(CURDIR)/scripts/verify.sh"
 
 loop:
-	bash scripts/loop.sh --max-iters 3 --goal "verify-green"
+	bash "$(CURDIR)/scripts/loop.sh" --max-iters 3 --goal "verify-green"
 
 arch:
-	bash scripts/arch_check.sh
+	bash "$(CURDIR)/scripts/arch_check.sh"
 
 test:
 	go test -race -v ./...
