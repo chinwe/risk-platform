@@ -7,7 +7,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/model"
 )
 
-func TestCompileProductionRulesR01ToR04(t *testing.T) {
+func TestCompileAllProductionRules(t *testing.T) {
 	sandbox, err := NewSafeExpressions(StandardJitter())
 	if err != nil {
 		t.Fatalf("NewSafeExpressions: %v", err)
@@ -22,19 +22,176 @@ func TestCompileProductionRulesR01ToR04(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 4 {
-		t.Fatalf("expected 4 rules, got %d", len(specs))
+	if len(specs) != 8 {
+		t.Fatalf("expected 8 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
-		t.Fatalf("CompileAll failed on valid R-01..R-04: %v", err)
+		t.Fatalf("CompileAll failed on valid R-01..R-08: %v", err)
 	}
-	if len(rs.Rules) != 4 {
-		t.Fatalf("expected 4 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 8 {
+		t.Fatalf("expected 8 compiled rules, got %d", len(rs.Rules))
 	}
-	// Verify priority DESC ordering: R-01 (100) > R-02 (90) > R-03 (80) > R-04 (70)
-	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[3].Spec.ID != "R-04" {
-		t.Fatalf("unexpected priority order: %s .. %s", rs.Rules[0].Spec.ID, rs.Rules[3].Spec.ID)
+	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
+		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
+	}
+	last := rs.Rules[len(rs.Rules)-1]
+	if last.Spec.ID != "R-04" || last.Spec.Priority != 70 {
+		t.Fatalf("expected lowest priority R-04 (70), got %s (%d)", last.Spec.ID, last.Spec.Priority)
+	}
+}
+
+func TestPostLoginDefenseRulesR05ToR08(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-13", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	cases := []struct {
+		name         string
+		eventType    string
+		features     map[string]any
+		wantEffect   model.Effect
+		wantCategory model.ReasonCategory
+		wantRuleID   string
+	}{
+		{
+			name:      "R-05_hit_session_cookie_replay",
+			eventType: "session.refresh",
+			features: map[string]any{
+				"dbsc_bound":             false,
+				"session_ip_asn_changed": true,
+				"session_ja4_changed":    true,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-05",
+		},
+		{
+			name:      "R-05_miss_dbsc_bound",
+			eventType: "session.refresh",
+			features: map[string]any{
+				"dbsc_bound":             true,
+				"session_ip_asn_changed": true,
+				"session_ja4_changed":    true,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:      "R-06_hit_oauth_device_code_phishing",
+			eventType: "oauth.consent",
+			features: map[string]any{
+				"oauth_device_code_flow": true,
+				"oauth_app_verified":     false,
+				"oauth_high_priv_scope":  true,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-06",
+		},
+		{
+			name:      "R-06_miss_verified_app",
+			eventType: "oauth.consent",
+			features: map[string]any{
+				"oauth_device_code_flow": true,
+				"oauth_app_verified":     true,
+				"oauth_high_priv_scope":  true,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:      "R-07_hit_recovery_aal_downgrade",
+			eventType: "auth.recovery",
+			features: map[string]any{
+				"recovery_aal_downgraded": true,
+				"account_aal":             "AAL2",
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonPolicy,
+			wantRuleID:   "R-07",
+		},
+		{
+			name:      "R-07_miss_aal1_account",
+			eventType: "auth.recovery",
+			features: map[string]any{
+				"recovery_aal_downgraded": true,
+				"account_aal":             "AAL1",
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:      "R-08_hit_agent_unbound_sensitive_call",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_sensitive_tool":   true,
+				"dpop_bound":             false,
+				"agent_tool_call_cnt_1m": 3,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-08",
+		},
+		{
+			name:      "R-08_hit_agent_high_rate_bound_call",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_sensitive_tool":   true,
+				"dpop_bound":             true,
+				"agent_tool_call_cnt_1m": 25,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-08",
+		},
+		{
+			name:      "R-08_miss_agent_bound_low_rate",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_sensitive_tool":   true,
+				"dpop_bound":             true,
+				"agent_tool_call_cnt_1m": 5,
+			},
+			wantEffect: model.EffectPass,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng.Evaluate(EvalInput{
+				EventType: tc.eventType,
+				SID:       "sid_post_login_" + tc.name,
+				TenantID:  "t_A",
+				SubjectID: "u_post_login",
+				Features:  tc.features,
+				NowMillis: 1700000000000,
+			})
+			if res.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (hits=%+v)", tc.wantEffect, res.Effect, res.Hits)
+			}
+			if tc.wantRuleID != "" {
+				if len(res.Hits) != 1 || res.Hits[0].RuleID != tc.wantRuleID {
+					t.Fatalf("expected hit %s, got %+v", tc.wantRuleID, res.Hits)
+				}
+				if res.ReasonCategory != tc.wantCategory {
+					t.Fatalf("expected category %s, got %s", tc.wantCategory, res.ReasonCategory)
+				}
+			} else if len(res.Hits) != 0 {
+				t.Fatalf("expected no hits, got %+v", res.Hits)
+			}
+		})
 	}
 }
 
@@ -103,7 +260,6 @@ func TestCompilerGatesAndSandboxEscapes(t *testing.T) {
 		})
 	}
 
-	// Sandbox escape payloads must all be rejected at compile time
 	escapes := []string{
 		"new java.io.File('/etc/passwd')",
 		"Class.forName('java.lang.Runtime')",

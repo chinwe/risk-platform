@@ -21,6 +21,31 @@ func TestDegradeMatrixFailClosedPolicy(t *testing.T) {
 	}
 }
 
+func TestClassifyActionPostLoginDegradePolicy(t *testing.T) {
+	sensitiveActions := []string{
+		"auth.recovery",
+		"auth.mfa.reset",
+		"oauth.consent",
+		"oauth.device_code",
+		"agent.tool_call",
+	}
+	for _, act := range sensitiveActions {
+		got := model.ClassifyAction(act)
+		if got != model.ActionSensitive {
+			t.Fatalf("ClassifyAction(%q) = %s, want %s", act, got, model.ActionSensitive)
+		}
+		for _, st := range []State{StateD1, StateD2} {
+			if v := MatrixVerdict(got, st); !v.FailClosed {
+				t.Fatalf("action %q in %s must fail-closed, got %+v", act, st, v)
+			}
+		}
+	}
+
+	if got := model.ClassifyAction("session.refresh"); got != model.ActionEntry {
+		t.Fatalf("ClassifyAction(%q) = %s, want %s", "session.refresh", got, model.ActionEntry)
+	}
+}
+
 func TestDegradeStateMachineHysteresisAndHardCap(t *testing.T) {
 	sm := NewStateMachine(Policy{
 		ErrorRateThreshold: 0.05,
@@ -31,24 +56,19 @@ func TestDegradeStateMachineHysteresisAndHardCap(t *testing.T) {
 		D2MaxMillis:        100,
 	})
 
-	// Brief spike does not trigger D1
 	if s := sm.OnSignal(true, 0.20, 80, 0); s != StateNormal {
 		t.Fatalf("expected NORMAL on first unhealthy tick, got %s", s)
 	}
-	// Sustained unhealthy >= enterHoldMs -> D1
 	if s := sm.OnSignal(true, 0.20, 80, 15); s != StateD1 {
 		t.Fatalf("expected D1, got %s", s)
 	}
-	// Sustained unhealthy >= d1ToD2Ms -> D2
 	if s := sm.OnSignal(true, 0.20, 80, 70); s != StateD2 {
 		t.Fatalf("expected D2, got %s", s)
 	}
-	// Exceeding D2 hard cap triggers escalation
 	sm.OnSignal(false, 1.0, 500, 180)
 	if !sm.HardCapEscalated() {
 		t.Fatalf("expected hardCapEscalated=true after D2MaxMillis")
 	}
-	// Recovery requires sustained healthy >= recoverHoldMs
 	sm.OnSignal(true, 0.01, 10, 200)
 	if sm.State() != StateD2 {
 		t.Fatalf("should stay D2 before recoverHoldMs")

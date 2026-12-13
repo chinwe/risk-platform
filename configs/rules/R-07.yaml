@@ -1,0 +1,41 @@
+id: R-07
+name: RECOVERY_AAL_DOWNGRADE
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.3]
+desc: 账号找回 AAL 降级拦截：AAL2/AAL3 账号在恢复流程中发生保障等级降级
+
+when:
+  event: auth.recovery
+
+features:
+  - recovery_aal_downgraded
+  - account_aal
+
+expr: "recovery_aal_downgraded == true and account_aal in ['AAL2', 'AAL3']"
+
+priority: 96
+score: 90
+decision: REJECT
+short_circuit: true
+category: POLICY
+evidence_required: 2
+
+action:
+  - suspend_action: { action: auth.recovery, duration: 1h, scope: user }
+  - alert: { channel: security_oncall, level: P1, dedup: 10m }
+
+tests:
+  - name: AAL3 账号恢复流发生降级
+    kind: hit
+    given: { recovery_aal_downgraded: true, account_aal: AAL3 }
+    expect: REJECT
+  - name: AAL3 账号未降级恢复
+    kind: miss
+    given: { recovery_aal_downgraded: false, account_aal: AAL3 }
+    expect: PASS
+  - name: AAL1 账号恢复流降级标记不触发高保障阻断
+    kind: boundary
+    given: { recovery_aal_downgraded: true, account_aal: AAL1 }
+    expect: PASS

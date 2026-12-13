@@ -1,0 +1,43 @@
+id: R-05
+name: SESSION_COOKIE_REPLAY
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.1]
+desc: Infostealer 会话重放：未绑定 DBSC 且会话期 IP/ASN 与 JA4 同时漂移
+
+when:
+  event: session.refresh
+
+features:
+  - dbsc_bound
+  - session_ip_asn_changed
+  - session_ja4_changed
+
+expr: "not dbsc_bound and session_ip_asn_changed and session_ja4_changed"
+
+priority: 95
+score: 85
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - force_logout: { scope: session }
+  - revoke_ticket: { scope: all }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: 未绑定 DBSC 且 IP/ASN 与 JA4 同时漂移
+    kind: hit
+    given: { dbsc_bound: false, session_ip_asn_changed: true, session_ja4_changed: true }
+    expect: REJECT
+  - name: 已绑定 DBSC 的正常会话刷新
+    kind: miss
+    given: { dbsc_bound: true, session_ip_asn_changed: true, session_ja4_changed: true }
+    expect: PASS
+  - name: 仅 IP/ASN 切换但 JA4 未变化
+    kind: boundary
+    given: { dbsc_bound: false, session_ip_asn_changed: true, session_ja4_changed: false }
+    expect: PASS
