@@ -8,13 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
-func newTestServer(t *testing.T) *httptest.Server {
+func newTestHTTPServer(t *testing.T) *HTTPServer {
 	t.Helper()
 	sandbox, err := engine.NewSafeExpressions(engine.StandardJitter())
 	if err != nil {
@@ -35,7 +37,12 @@ func newTestServer(t *testing.T) *httptest.Server {
 	eng := engine.NewRuleEngine(rs, sandbox, nil)
 	sm := degrade.NewStateMachine(degrade.StandardPolicy())
 	svc := service.NewRiskDecideService(eng, service.StaticFeatureProvider{}, sm, service.NewMemoryDecisionStore())
-	return httptest.NewServer(NewHTTPServer(svc).Handler())
+	return NewHTTPServer(svc)
+}
+
+func newTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(newTestHTTPServer(t).Handler())
 }
 
 func TestHTTPContractEvaluateReplayMetricsAndProbes(t *testing.T) {
@@ -239,5 +246,119 @@ func TestHTTPFallbackDefaultChallengeAndMetrics(t *testing.T) {
 	}
 	if !strings.Contains(mBuf.String(), `risk_rule_eval_total{rule_id="R-05",outcome="hit"} 1`) {
 		t.Fatalf("expected R-05 hit metric == 1, got:\n%s", mBuf.String())
+	}
+}
+
+func TestHTTPSSFSignalEndpoint(t *testing.T) {
+	unconfigured := newTestServer(t)
+	defer unconfigured.Close()
+
+	resp501, err := http.Post(unconfigured.URL+"/v1/signals/ssf", "application/secevent+jwt", strings.NewReader("a.b.c"))
+	if err != nil {
+		t.Fatalf("POST unconfigured /v1/signals/ssf: %v", err)
+	}
+	defer resp501.Body.Close()
+	if resp501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("unconfigured SSF status: got %d, want 501", resp501.StatusCode)
+	}
+
+	secret := []byte("http-ssf-secret")
+	sink := ssf.NewMemoryActionSink()
+	srv := newTestHTTPServer(t)
+	srv.SetSSFReceiver(ssf.NewReceiver(ssf.Config{
+		AllowedIssuers:   []string{"https://idp.example.com"},
+		ExpectedAudience: "https://risk-service.local/v1/signals/ssf",
+		Verifier:         ssf.HS256Verifier{Secret: secret},
+		Sink:             sink,
+	}))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	respCT, err := http.Post(ts.URL+"/v1/signals/ssf", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST wrong content-type: %v", err)
+	}
+	defer respCT.Body.Close()
+	if respCT.StatusCode != http.StatusBadRequest {
+		t.Fatalf("wrong content-type status: got %d, want 400", respCT.StatusCode)
+	}
+
+	tok, err := ssf.SignHS256(ssf.SETClaims{
+		Iss:   "https://idp.example.com",
+		Iat:   time.Now().Unix(),
+		Jti:   "http-jti-1",
+		Aud:   ssf.Audience{"https://risk-service.local/v1/signals/ssf"},
+		SubID: &ssf.SubjectID{Format: "iss_sub", Iss: "https://idp.example.com", Sub: "u-http-1"},
+		Events: map[string]map[string]any{
+			ssf.EventSessionRevoked: {"reason": "idp_logout"},
+		},
+	}, secret)
+	if err != nil {
+		t.Fatalf("sign SET: %v", err)
+	}
+
+	respOK, err := http.Post(ts.URL+"/v1/signals/ssf", "application/secevent+jwt; charset=utf-8", strings.NewReader(tok))
+	if err != nil {
+		t.Fatalf("POST valid SET: %v", err)
+	}
+	defer respOK.Body.Close()
+	if respOK.StatusCode != http.StatusAccepted {
+		t.Fatalf("valid SET status: got %d, want 202", respOK.StatusCode)
+	}
+
+	respDup, err := http.Post(ts.URL+"/v1/signals/ssf", "application/secevent+jwt", strings.NewReader(tok))
+	if err != nil {
+		t.Fatalf("POST duplicate SET: %v", err)
+	}
+	defer respDup.Body.Close()
+	if respDup.StatusCode != http.StatusAccepted {
+		t.Fatalf("duplicate SET status: got %d, want 202", respDup.StatusCode)
+	}
+	if len(sink.Actions()) != 2 {
+		t.Fatalf("expected 2 actions emitted once across duplicate, got %d", len(sink.Actions()))
+	}
+
+	badTok, _ := ssf.SignHS256(ssf.SETClaims{
+		Iss:   "https://idp.example.com",
+		Iat:   time.Now().Unix(),
+		Jti:   "http-jti-bad",
+		Aud:   ssf.Audience{"https://risk-service.local/v1/signals/ssf"},
+		SubID: &ssf.SubjectID{Format: "opaque", ID: "u-bad"},
+		Events: map[string]map[string]any{
+			ssf.EventSessionRevoked: {},
+		},
+	}, []byte("wrong-secret"))
+	respBad, err := http.Post(ts.URL+"/v1/signals/ssf", "application/secevent+jwt", strings.NewReader(badTok))
+	if err != nil {
+		t.Fatalf("POST bad-sig SET: %v", err)
+	}
+	defer respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad-sig status: got %d, want 400", respBad.StatusCode)
+	}
+	var derr ssf.DeliveryError
+	if err := json.NewDecoder(respBad.Body).Decode(&derr); err != nil {
+		t.Fatalf("decode delivery error: %v", err)
+	}
+	if derr.Err != ssf.ErrAuthenticationFailed {
+		t.Fatalf("expected authentication_failed, got %+v", derr)
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	var mBuf bytes.Buffer
+	_, _ = mBuf.ReadFrom(mResp.Body)
+	metrics := mBuf.String()
+	for _, want := range []string{
+		`risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1`,
+		`risk_ssf_signals_total{event_type="session-revoked",outcome="duplicate"} 1`,
+		`risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected %q in /metrics:\n%s", want, metrics)
+		}
 	}
 }

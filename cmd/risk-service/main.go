@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,12 +15,36 @@ import (
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/server"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/ssf"
 )
+
+type loggingActionSink struct {
+	mem    *ssf.MemoryActionSink
+	logger *slog.Logger
+}
+
+func (s *loggingActionSink) Emit(ctx context.Context, action ssf.RevocationAction) error {
+	if err := s.mem.Emit(ctx, action); err != nil {
+		return err
+	}
+	s.logger.Info("ssf revocation action",
+		"action", action.Action,
+		"event_type", action.EventType,
+		"jti", action.JTI,
+		"issuer", action.Issuer,
+		"subject_id", action.Subject.ID,
+		"subject_sub", action.Subject.Sub,
+	)
+	return nil
+}
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	rulesDir := flag.String("rules-dir", "./configs/rules", "Directory containing rule YAML files")
 	version := flag.String("rule-version", "v1.0.0", "Initial ruleset version")
+	ssfSecret := flag.String("ssf-hmac-secret", "", "HS256 secret for POST /v1/signals/ssf (falls back to SSF_HMAC_SECRET)")
+	ssfIssuers := flag.String("ssf-issuers", "", "Comma-separated allowed SSF SET issuers")
+	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -53,6 +78,30 @@ func main() {
 	sm := degrade.NewStateMachine(degrade.StandardPolicy())
 	svc := service.NewRiskDecideService(eng, service.StaticFeatureProvider{}, sm, service.NewMemoryDecisionStore())
 	srv := server.NewHTTPServer(svc)
+
+	secret := strings.TrimSpace(*ssfSecret)
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("SSF_HMAC_SECRET"))
+	}
+	if secret != "" {
+		var issuers []string
+		for _, part := range strings.Split(*ssfIssuers, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				issuers = append(issuers, trimmed)
+			}
+		}
+		rx := ssf.NewReceiver(ssf.Config{
+			AllowedIssuers:   issuers,
+			ExpectedAudience: *ssfAudience,
+			Verifier:         ssf.HS256Verifier{Secret: []byte(secret)},
+			Sink: &loggingActionSink{
+				mem:    ssf.NewMemoryActionSink(),
+				logger: logger,
+			},
+		})
+		srv.SetSSFReceiver(rx)
+		logger.Info("ssf receiver enabled", "issuers", issuers, "audience", *ssfAudience)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
