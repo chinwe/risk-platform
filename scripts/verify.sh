@@ -125,7 +125,7 @@ curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
 DECISION_ID="$(python3 - "$EVAL_OUT" <<'PY'
 import json, sys
 raw = open(sys.argv[1]).read()
-for forbidden in ("cohort", "shadow", "score", "hits", "R-01", "featureSnapshot"):
+for forbidden in ("tenantTier", "cohort", "shadow", "score", "hits", "R-01", "featureSnapshot"):
     assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
 d = json.loads(raw)
 assert d["effect"] == "REJECT", f"expected REJECT, got {d}"
@@ -144,6 +144,39 @@ python3 - "$REPLAY_OUT" <<'PY'
 import json, sys
 d = json.loads(open(sys.argv[1]).read())
 assert d["consistent"] is True, f"replay inconsistent: {d}"
+PY
+
+PRO_PASS_OUT="${EVIDENCE_DIR}/last_evaluate_pro_pass.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-pro-pass","idempotencyKey":"verify-idem-pro-pass","subjectType":"user","subjectId":"u_pro_1","tenantId":"t_pro","tenantTier":"pro_installer","action":"auth.login","eventType":"auth.login","sid":"sid-verify-pro-pass","payload":{"result":"fail"},"features":{"login_fail_accounts_ip24":20,"did_account_cnt_7d":3,"asn_type":"broadband"}}' \
+  > "$PRO_PASS_OUT"
+
+python3 - "$PRO_PASS_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-01-PRO", "cohort", "shadow", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "PASS", f"expected PASS for pro_installer 20/3, got {d}"
+assert d["degraded"] is False
+PY
+
+PRO_CHALLENGE_OUT="${EVIDENCE_DIR}/last_evaluate_pro_challenge.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-pro-challenge","idempotencyKey":"verify-idem-pro-challenge","subjectType":"user","subjectId":"u_pro_2","tenantId":"t_pro","tenantTier":"pro_installer","action":"auth.login","eventType":"auth.login","sid":"sid-verify-pro-challenge","payload":{"result":"fail"},"features":{"login_fail_accounts_ip24":20,"did_account_cnt_7d":12,"asn_type":"broadband"}}' \
+  > "$PRO_CHALLENGE_OUT"
+
+python3 - "$PRO_CHALLENGE_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-01-PRO", "cohort", "shadow", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "CHALLENGE", f"expected CHALLENGE for pro_installer 20/12, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"unexpected category for pro_installer: {d}"
+assert d["degraded"] is False
 PY
 
 SESSION_OUT="${EVIDENCE_DIR}/last_evaluate_r05.json"
@@ -287,7 +320,9 @@ curl -fsS "http://127.0.0.1:${PORT}/readyz" >/dev/null
 
 curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="skip"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-01-PRO",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_policy_route_total{cohort="primary"' "${EVIDENCE_DIR}/last_metrics.txt"
@@ -421,7 +456,7 @@ fi
 run_gate "risk_replay_cli" python3 - "$REPLAY_LIVE_OUT" <<'PY'
 import json, sys
 d = json.loads(open(sys.argv[1]).read())
-assert d["total"] >= 4, f"expected total>=4 from live audit JSONL, got {d}"
+assert d["total"] >= 7, f"expected total>=7 from live audit JSONL, got {d}"
 assert d["changed"] == 0, f"expected changed=0 from live audit JSONL, got {d}"
 assert d["deterministic"] is True, f"expected deterministic=true from live audit JSONL, got {d}"
 PY
