@@ -5,25 +5,17 @@ on:
   pull_request:
 
 jobs:
-  test-and-probe:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
-      - name: Run Go tests with race detector
-        run: go test -race -v ./...
-      - name: Build binaries
-        run: |
-          go build -o bin/risk-service ./cmd/risk-service
-          go build -o bin/authz-probe ./cmd/authz-probe
-      - name: Assert authz-probe catches planted defects
-        run: |
-          set +e
-          ./bin/authz-probe --demo
-          code=$?
-          if [ "$code" -ne 1 ]; then
-            echo "Expected exit code 1 (defects caught), got $code"
-            exit 1
-          fi
+      - name: Run canonical verification loop
+        run: bash scripts/verify.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence
+          path: .verify/
