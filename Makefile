@@ -15,6 +15,7 @@ test:
 build:
 	go build -o bin/risk-service ./cmd/risk-service
 	go build -o bin/authz-probe ./cmd/authz-probe
+	go build -o bin/risk-replay ./cmd/risk-replay
 
 run:
 	go run ./cmd/risk-service -addr=:8080 -rules-dir=./configs/rules

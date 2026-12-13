@@ -22,11 +22,11 @@ func NewReplayService(eng *RuleEngine) *ReplayService {
 	return &ReplayService{engine: eng}
 }
 
-func (r *ReplayService) Replay(d model.Decision) ReplayResult {
+func evalInputFromDecision(d model.Decision) EvalInput {
 	payload, _ := d.EventSnapshot["payload"].(map[string]any)
 	sid, _ := d.EventSnapshot["sid"].(string)
 
-	in := EvalInput{
+	return EvalInput{
 		EventType: d.EventType,
 		Payload:   payload,
 		SID:       sid,
@@ -35,8 +35,10 @@ func (r *ReplayService) Replay(d model.Decision) ReplayResult {
 		Features:  d.FeatureSnapshot,
 		NowMillis: d.DecidedAtMillis,
 	}
+}
 
-	replayed := r.engine.Evaluate(in)
+func (r *ReplayService) Replay(d model.Decision) ReplayResult {
+	replayed := r.engine.Evaluate(evalInputFromDecision(d))
 	var diffs []string
 	if replayed.Effect != d.Result.Effect {
 		diffs = append(diffs, fmt.Sprintf("effect: %s -> %s", d.Result.Effect, replayed.Effect))
