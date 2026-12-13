@@ -273,3 +273,114 @@ func TestDecideServiceShadowAndCanaryRouting(t *testing.T) {
 		t.Fatalf("unexpected canary decision record: ok=%v dec=%+v", ok, canaryDec)
 	}
 }
+
+func TestDecideServiceMultiTenantLayeringAndNonLeakage(t *testing.T) {
+	sandbox, err := engine.NewSafeExpressions(engine.StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := engine.NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := engine.LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("v-tenant", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := engine.NewRuleEngine(rs, sandbox, nil)
+	sm := degrade.NewStateMachine(degrade.StandardPolicy())
+	store := NewMemoryDecisionStore()
+	svc := NewRiskDecideService(eng, StaticFeatureProvider{}, sm, store)
+
+	cView := svc.Evaluate(context.Background(), DecideRequest{
+		RequestID:   "req-c-1",
+		SubjectType: "user",
+		SubjectID:   "u_c1",
+		TenantID:    "t_c",
+		TenantTier:  model.TierConsumer,
+		Action:      "auth.login",
+		EventType:   "auth.login",
+		SID:         "sid-c-1",
+		Payload:     map[string]any{"result": "fail"},
+		Features: map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       4,
+			"asn_type":                 "broadband",
+		},
+	}, 1000)
+	if cView.Effect != model.EffectReject {
+		t.Fatalf("consumer expected REJECT, got %+v", cView)
+	}
+
+	proPassView := svc.Evaluate(context.Background(), DecideRequest{
+		RequestID:   "req-pro-pass",
+		SubjectType: "user",
+		SubjectID:   "u_pro1",
+		TenantID:    "t_pro",
+		TenantTier:  model.TierProInstaller,
+		Action:      "auth.login",
+		EventType:   "auth.login",
+		SID:         "sid-pro-pass",
+		Payload:     map[string]any{"result": "fail"},
+		Features: map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       4,
+			"asn_type":                 "broadband",
+		},
+	}, 2000)
+	if proPassView.Effect != model.EffectPass {
+		t.Fatalf("pro_installer 20/3 expected PASS, got %+v", proPassView)
+	}
+
+	proChallengeView := svc.Evaluate(context.Background(), DecideRequest{
+		RequestID:   "req-pro-challenge",
+		SubjectType: "user",
+		SubjectID:   "u_pro2",
+		TenantID:    "t_pro",
+		TenantTier:  model.TierProInstaller,
+		Action:      "auth.login",
+		EventType:   "auth.login",
+		SID:         "sid-pro-challenge",
+		Payload:     map[string]any{"result": "fail"},
+		Features: map[string]any{
+			"login_fail_accounts_ip24": 20,
+			"did_account_cnt_7d":       12,
+			"asn_type":                 "broadband",
+		},
+	}, 3000)
+	if proChallengeView.Effect != model.EffectChallenge {
+		t.Fatalf("pro_installer 20/12 expected CHALLENGE, got %+v", proChallengeView)
+	}
+
+	for _, v := range []model.DecisionView{cView, proPassView, proChallengeView} {
+		raw, _ := json.Marshal(v)
+		wire := string(raw)
+		for _, forbidden := range []string{"tenantTier", "scope", "overridden_by", "R-01-PRO", "cohort", "shadow", "score", "hits", "ruleName", "featureSnapshot"} {
+			if strings.Contains(wire, forbidden) {
+				t.Fatalf("DecisionView leaked %q: %s", forbidden, wire)
+			}
+		}
+	}
+
+	stored, ok := store.Get(context.Background(), proPassView.DecisionID)
+	if !ok {
+		t.Fatalf("pro_installer decision not stored")
+	}
+	if stored.Subject.TenantTier != model.TierProInstaller {
+		t.Fatalf("expected stored TenantTier=%q, got %q", model.TierProInstaller, stored.Subject.TenantTier)
+	}
+	foundSkip := false
+	for _, sk := range stored.Result.Skips {
+		if sk.RuleID == "R-01" && sk.Reason == "overridden_by:R-01-PRO" {
+			foundSkip = true
+			break
+		}
+	}
+	if !foundSkip {
+		t.Fatalf("expected stored skip overridden_by:R-01-PRO, got %+v", stored.Result.Skips)
+	}
+}

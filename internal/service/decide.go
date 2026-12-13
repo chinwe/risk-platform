@@ -19,17 +19,18 @@ const (
 )
 
 type DecideRequest struct {
-	RequestID      string         `json:"requestId"`
-	IdempotencyKey string         `json:"idempotencyKey"`
-	SubjectType    string         `json:"subjectType"`
-	SubjectID      string         `json:"subjectId"`
-	TenantID       string         `json:"tenantId"`
-	Action         string         `json:"action"`
-	EventType      string         `json:"eventType"`
-	SID            string         `json:"sid"`
-	Payload        map[string]any `json:"payload"`
-	Features       map[string]any `json:"features,omitempty"`
-	TimeoutMs      int64          `json:"timeoutMs"`
+	RequestID      string           `json:"requestId"`
+	IdempotencyKey string           `json:"idempotencyKey"`
+	SubjectType    string           `json:"subjectType"`
+	SubjectID      string           `json:"subjectId"`
+	TenantID       string           `json:"tenantId"`
+	TenantTier     model.TenantTier `json:"tenantTier,omitempty"`
+	Action         string           `json:"action"`
+	EventType      string           `json:"eventType"`
+	SID            string           `json:"sid"`
+	Payload        map[string]any   `json:"payload"`
+	Features       map[string]any   `json:"features,omitempty"`
+	TimeoutMs      int64            `json:"timeoutMs"`
 }
 
 type FeatureProvider interface {
@@ -136,7 +137,12 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		nowMs = time.Now().UnixMilli()
 	}
 	start := time.Now()
-	subject := model.Subject{Type: req.SubjectType, ID: req.SubjectID, TenantID: req.TenantID}
+	subject := model.Subject{
+		Type:       req.SubjectType,
+		ID:         req.SubjectID,
+		TenantID:   req.TenantID,
+		TenantTier: req.TenantTier,
+	}
 
 	if req.IdempotencyKey != "" {
 		s.idempMu.Lock()
@@ -171,13 +177,14 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		evType = req.Action
 	}
 	rr := s.router.Evaluate(engine.EvalInput{
-		EventType: evType,
-		Payload:   req.Payload,
-		SID:       req.SID,
-		TenantID:  req.TenantID,
-		SubjectID: req.SubjectID,
-		Features:  snap,
-		NowMillis: nowMs,
+		EventType:  evType,
+		Payload:    req.Payload,
+		SID:        req.SID,
+		TenantID:   req.TenantID,
+		TenantTier: req.TenantTier,
+		SubjectID:  req.SubjectID,
+		Features:   snap,
+		NowMillis:  nowMs,
 	})
 
 	view := toWhitelistView(decisionID, rr.Live, false, evalAt)

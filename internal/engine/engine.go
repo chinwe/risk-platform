@@ -13,14 +13,15 @@ import (
 type WhitelistResolver func(subjectID, tenantID string) map[string]bool
 
 type EvalInput struct {
-	EventType string
-	Payload   map[string]any
-	Context   map[string]any
-	SID       string
-	TenantID  string
-	SubjectID string
-	Features  map[string]any
-	NowMillis int64
+	EventType  string
+	Payload    map[string]any
+	Context    map[string]any
+	SID        string
+	TenantID   string
+	TenantTier model.TenantTier
+	SubjectID  string
+	Features   map[string]any
+	NowMillis  int64
 }
 
 // RuleEngine is a stateless, pure-function evaluation kernel with lock-free hot-reload.
@@ -132,6 +133,48 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 	return e.evaluateWith(e.ruleSet.Load(), in, true)
 }
 
+func overrideBeats(cand, cur *CompiledRule) bool {
+	candSpecific := cand.Spec.Scope.IsSpecificTenant()
+	curSpecific := cur.Spec.Scope.IsSpecificTenant()
+	if candSpecific != curSpecific {
+		return candSpecific
+	}
+	if cand.Spec.Priority != cur.Spec.Priority {
+		return cand.Spec.Priority > cur.Spec.Priority
+	}
+	return cand.Spec.ID < cur.Spec.ID
+}
+
+func resolveOverrides(rules []*CompiledRule, eventType string, tier model.TenantTier, tenantID string) map[string]string {
+	var best map[string]*CompiledRule
+	for _, cr := range rules {
+		spec := cr.Spec
+		if spec.OverridesRule == "" || spec.When.Event != eventType {
+			continue
+		}
+		if spec.Status == "suspended" || spec.Status == "deprecated" || spec.Status == "draft" {
+			continue
+		}
+		if !spec.Scope.Matches(tier, tenantID) {
+			continue
+		}
+		if best == nil {
+			best = make(map[string]*CompiledRule)
+		}
+		if cur, ok := best[spec.OverridesRule]; !ok || overrideBeats(cr, cur) {
+			best[spec.OverridesRule] = cr
+		}
+	}
+	if len(best) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(best))
+	for targetID, winner := range best {
+		out[targetID] = winner.Spec.ID
+	}
+	return out
+}
+
 func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool) model.EvaluationResult {
 	if rs == nil {
 		return model.EvaluationResult{
@@ -143,6 +186,8 @@ func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool
 	if e.whitelist != nil {
 		whitelisted = e.whitelist(in.SubjectID, in.TenantID)
 	}
+
+	overriddenBy := resolveOverrides(rs.Rules, in.EventType, in.TenantTier, in.TenantID)
 
 	var hits []model.Hit
 	var skips []model.Skip
@@ -166,6 +211,19 @@ func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool
 		if spec.Status == "suspended" || spec.Status == "deprecated" || spec.Status == "draft" {
 			continue
 		}
+		if !spec.Scope.Matches(in.TenantTier, in.TenantID) {
+			continue
+		}
+		if spec.OverridesRule != "" && overriddenBy[spec.OverridesRule] != spec.ID {
+			continue
+		}
+		if childID, ok := overriddenBy[spec.ID]; ok {
+			if recordCounters {
+				e.inc(e.skipCounters, spec.ID)
+			}
+			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "overridden_by:" + childID})
+			continue
+		}
 		if whitelisted[spec.ID] {
 			if recordCounters {
 				e.inc(e.skipCounters, spec.ID)
@@ -174,7 +232,7 @@ func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool
 			continue
 		}
 
-		vars := buildEvalVars(in.Features, in.Payload, in.Context, in.SID, spec.ID, in.TenantID, in.NowMillis)
+		vars := buildEvalVars(in.Features, in.Payload, in.Context, in.SID, spec.ID, in.TenantID, in.TenantTier, in.NowMillis)
 
 		if cr.Filter != nil {
 			ok, err := e.safeEval(cr.Filter, vars)
@@ -299,14 +357,14 @@ func (e *RuleEngine) safeEval(ce *CompiledExpr, vars map[string]any) (res bool, 
 	return e.sandbox.EvalBool(ce, vars)
 }
 
-func buildEvalVars(features, payload, ctxMap map[string]any, sid, ruleID, tenant string, nowMs int64) map[string]any {
+func buildEvalVars(features, payload, ctxMap map[string]any, sid, ruleID, tenant string, tenantTier model.TenantTier, nowMs int64) map[string]any {
 	if payload == nil {
 		payload = map[string]any{}
 	}
 	if ctxMap == nil {
 		ctxMap = map[string]any{}
 	}
-	vars := make(map[string]any, len(catalog.AllFeatures())+7)
+	vars := make(map[string]any, len(catalog.AllFeatures())+8)
 	for k := range catalog.AllFeatures() {
 		vars[k] = nil
 	}
@@ -317,6 +375,7 @@ func buildEvalVars(features, payload, ctxMap map[string]any, sid, ruleID, tenant
 	vars["context"] = ctxMap
 	vars["sid"] = sid
 	vars["tenant"] = tenant
+	vars["tenant_tier"] = string(tenantTier)
 	vars["__sid__"] = sid
 	vars["__rule_id__"] = ruleID
 	vars["__now__"] = nowMs

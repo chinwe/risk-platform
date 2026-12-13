@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 8 {
-		t.Fatalf("expected 8 rules, got %d", len(specs))
+	if len(specs) != 9 {
+		t.Fatalf("expected 9 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
 		t.Fatalf("CompileAll failed on valid R-01..R-08: %v", err)
 	}
-	if len(rs.Rules) != 8 {
-		t.Fatalf("expected 8 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 9 {
+		t.Fatalf("expected 9 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
