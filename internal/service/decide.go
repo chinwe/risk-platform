@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,7 +28,7 @@ type DecideRequest struct {
 	EventType      string         `json:"eventType"`
 	SID            string         `json:"sid"`
 	Payload        map[string]any `json:"payload"`
-	Features       map[string]any `json:"features,omitempty"` // optional caller-supplied snapshot for local/shadow tests
+	Features       map[string]any `json:"features,omitempty"`
 	TimeoutMs      int64          `json:"timeoutMs"`
 }
 
@@ -83,7 +84,6 @@ type idempHold struct {
 	atMs int64
 }
 
-// RiskDecideService orchestrates: Idempotency -> Degrade-before-Rules -> Pure Engine -> Whitelist View -> Audit.
 type RiskDecideService struct {
 	engine   *engine.RuleEngine
 	features FeatureProvider
@@ -126,7 +126,7 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	start := time.Now()
 	subject := model.Subject{Type: req.SubjectType, ID: req.SubjectID, TenantID: req.TenantID}
 
-	// ① Idempotency: return first decision within 10m window without recomputing (prevents jitter probing).
+	// Return first decision within 10m window without recomputing to prevent jitter probing.
 	if req.IdempotencyKey != "" {
 		s.idempMu.Lock()
 		if h, ok := s.idemp[req.IdempotencyKey]; ok && nowMs-h.atMs < IdempotencyTTLMs {
@@ -139,13 +139,12 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	decisionID := fmt.Sprintf("dec_%d_%d", nowMs, s.seq.Add(1))
 	evalAt := time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
 
-	// ② Degrade BEFORE rules: never evaluate rules against untrusted/degraded features.
+	// Never evaluate rules against untrusted/degraded features.
 	dState := s.degrade.State()
 	if dState.Degraded() {
 		return s.buildDegradedDecision(ctx, req, subject, decisionID, dState, nowMs, evalAt, start)
 	}
 
-	// ③ Fetch feature snapshot under caller timeout budget (no retries on timeout).
 	fetchCtx := ctx
 	var cancel context.CancelFunc
 	if req.TimeoutMs > 0 {
@@ -157,7 +156,6 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		return s.buildDegradedDecision(ctx, req, subject, decisionID, degrade.StateD1, nowMs, evalAt, start)
 	}
 
-	// ④ Pure-function rule evaluation
 	evType := req.EventType
 	if evType == "" {
 		evType = req.Action
@@ -174,7 +172,6 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 
 	view := toWhitelistView(decisionID, res, false, evalAt)
 
-	// ⑤ Persist full server-side decision snapshot for replay/audit
 	_ = s.store.Save(ctx, model.Decision{
 		DecisionID:      decisionID,
 		RequestID:       req.RequestID,
@@ -278,7 +275,11 @@ func toWhitelistView(decisionID string, res model.EvaluationResult, degraded boo
 			if cMap, ok := act["challenge"].(map[string]any); ok {
 				cType, _ := cMap["type"].(string)
 				cMethod, _ := cMap["method"].(string)
-				ch = &model.Challenge{Type: cType, Method: cMethod}
+				ch = &model.Challenge{
+					Type:         cType,
+					Method:       cMethod,
+					Alternatives: extractAlternatives(cMap["alternatives"]),
+				}
 				if t, ok := cMap["ttl"].(int); ok && t > 0 {
 					ttl = t
 				}
@@ -289,14 +290,56 @@ func toWhitelistView(decisionID string, res model.EvaluationResult, degraded boo
 			break
 		}
 	}
+
+	obligations := []string{}
+	seen := make(map[string]bool, len(res.Obligations))
+	hasFallbackChallenge := false
+	for _, ob := range res.Obligations {
+		if ob == "" || seen[ob] {
+			continue
+		}
+		seen[ob] = true
+		obligations = append(obligations, ob)
+		if ob == "feature_fallback_challenge" {
+			hasFallbackChallenge = true
+		}
+	}
+	if res.Effect == model.EffectChallenge && ch == nil && hasFallbackChallenge {
+		ch = &model.Challenge{Type: "mfa", Method: "default"}
+	}
+
 	return model.DecisionView{
 		DecisionID:     decisionID,
 		Effect:         res.Effect,
 		ReasonCategory: res.ReasonCategory,
 		TTLSec:         ttl,
 		Challenge:      ch,
-		Obligations:    []string{},
+		Obligations:    obligations,
 		Degraded:       degraded,
 		EvaluatedAt:    evalAt,
 	}
+}
+
+func extractAlternatives(raw any) []string {
+	var out []string
+	switch list := raw.(type) {
+	case []string:
+		for _, item := range list {
+			s := strings.TrimSpace(item)
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if item == nil {
+				continue
+			}
+			s := strings.TrimSpace(fmt.Sprint(item))
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }

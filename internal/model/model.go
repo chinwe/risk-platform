@@ -100,8 +100,9 @@ type Subject struct {
 }
 
 type Challenge struct {
-	Type   string `json:"type"`
-	Method string `json:"method,omitempty"`
+	Type         string   `json:"type"`
+	Method       string   `json:"method,omitempty"`
+	Alternatives []string `json:"alternatives,omitempty"`
 }
 
 // DecisionView is the strict-whitelist external wire response.
@@ -174,6 +175,7 @@ type EvaluationResult struct {
 	ReasonCategory ReasonCategory `json:"reasonCategory"`
 	Hits           []Hit          `json:"hits"`
 	Skips          []Skip         `json:"skips"`
+	Obligations    []string       `json:"obligations,omitempty"`
 }
 
 type Decision struct {

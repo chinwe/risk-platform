@@ -29,23 +29,25 @@ type RuleEngine struct {
 	sandbox   *SafeExpressions
 	whitelist WhitelistResolver
 
-	mu              sync.RWMutex
-	hitCounters     map[string]*atomic.Int64
-	missCounters    map[string]*atomic.Int64
-	skipCounters    map[string]*atomic.Int64
-	circuitCounters map[string]*atomic.Int64
-	shadowCounters  map[string]*atomic.Int64
+	mu               sync.RWMutex
+	hitCounters      map[string]*atomic.Int64
+	missCounters     map[string]*atomic.Int64
+	skipCounters     map[string]*atomic.Int64
+	circuitCounters  map[string]*atomic.Int64
+	shadowCounters   map[string]*atomic.Int64
+	fallbackCounters map[string]*atomic.Int64
 }
 
 func NewRuleEngine(rs *RuleSet, sandbox *SafeExpressions, wl WhitelistResolver) *RuleEngine {
 	e := &RuleEngine{
-		sandbox:         sandbox,
-		whitelist:       wl,
-		hitCounters:     make(map[string]*atomic.Int64),
-		missCounters:    make(map[string]*atomic.Int64),
-		skipCounters:    make(map[string]*atomic.Int64),
-		circuitCounters: make(map[string]*atomic.Int64),
-		shadowCounters:  make(map[string]*atomic.Int64),
+		sandbox:          sandbox,
+		whitelist:        wl,
+		hitCounters:      make(map[string]*atomic.Int64),
+		missCounters:     make(map[string]*atomic.Int64),
+		skipCounters:     make(map[string]*atomic.Int64),
+		circuitCounters:  make(map[string]*atomic.Int64),
+		shadowCounters:   make(map[string]*atomic.Int64),
+		fallbackCounters: make(map[string]*atomic.Int64),
 	}
 	e.ruleSet.Store(rs)
 	return e
@@ -96,7 +98,16 @@ func (e *RuleEngine) MissCount(ruleID string) int64 {
 	return 0
 }
 
-// PrometheusMetrics renders OpenMetrics text for rule hit/miss/skip/circuit/shadow counters.
+func (e *RuleEngine) FallbackCount(ruleID string) int64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if c, ok := e.fallbackCounters[ruleID]; ok {
+		return c.Load()
+	}
+	return 0
+}
+
+// PrometheusMetrics renders OpenMetrics text for rule evaluation counters.
 func (e *RuleEngine) PrometheusMetrics() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -113,6 +124,7 @@ func (e *RuleEngine) PrometheusMetrics() string {
 	writeMap("skip", e.skipCounters)
 	writeMap("circuit", e.circuitCounters)
 	writeMap("shadow", e.shadowCounters)
+	writeMap("fallback", e.fallbackCounters)
 	return b.String()
 }
 
@@ -125,6 +137,14 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 
 	var hits []model.Hit
 	var skips []model.Skip
+	var obligations []string
+	seenObligations := make(map[string]bool)
+	addObligation := func(ob string) {
+		if !seenObligations[ob] {
+			seenObligations[ob] = true
+			obligations = append(obligations, ob)
+		}
+	}
 	totalScore := 0
 	effect := model.EffectPass
 	category := model.ReasonPolicy
@@ -155,6 +175,39 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 			if !ok {
 				continue
 			}
+		}
+
+		missingChallenge := false
+		missingPass := false
+		for _, fKey := range spec.Features {
+			if val, ok := in.Features[fKey]; ok && val != nil {
+				continue
+			}
+			feat, _ := catalog.FindFeature(fKey)
+			featPolicy := feat.EffectiveFallback()
+			if featPolicy == catalog.FallbackDefault && spec.OnMissing != "challenge" {
+				vars[fKey] = normalizeNumber(feat.FallbackValue)
+				continue
+			}
+			if spec.OnMissing == "challenge" || featPolicy == catalog.FallbackChallenge {
+				missingChallenge = true
+			} else {
+				missingPass = true
+			}
+		}
+		if missingChallenge {
+			e.inc(e.fallbackCounters, spec.ID)
+			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "feature_missing_challenge"})
+			if spec.Status != "shadow" {
+				effect = model.StrongestEffect(effect, model.EffectChallenge)
+				addObligation("feature_fallback_challenge")
+			}
+			continue
+		}
+		if missingPass {
+			e.inc(e.skipCounters, spec.ID)
+			skips = append(skips, model.Skip{RuleID: spec.ID, Reason: "feature_missing_pass"})
+			continue
 		}
 
 		matched, err := e.safeEval(cr.Expr, vars)
@@ -210,6 +263,7 @@ func (e *RuleEngine) Evaluate(in EvalInput) model.EvaluationResult {
 		ReasonCategory: category,
 		Hits:           hits,
 		Skips:          skips,
+		Obligations:    obligations,
 	}
 }
 
