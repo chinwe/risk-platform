@@ -1,0 +1,41 @@
+id: R-15
+name: REG_CAPTCHA_REQUIRED
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-3.2]
+desc: 注册发码动态滑块校验：首次发送、第2次及以上重发、邮箱变更或环境漂移且未通过人机滑块时触发挑战
+
+when:
+  event: auth.reg_email_send
+
+features:
+  - reg_captcha_required
+  - captcha_verified
+
+expr: "reg_captcha_required == true and not captcha_verified"
+
+priority: 92
+score: 60
+decision: CHALLENGE
+short_circuit: false
+category: VOLUME_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: slider_captcha, ttl: 120 }
+  - alert: { channel: security_oncall, level: P3, dedup: 10m }
+
+tests:
+  - name: 需要滑块且未通过人机验证触发挑战
+    kind: hit
+    given: { reg_captcha_required: true, captcha_verified: false }
+    expect: CHALLENGE
+  - name: 首次同邮箱同环境重发豁免滑块直接放行
+    kind: miss
+    given: { reg_captcha_required: false, captcha_verified: false }
+    expect: PASS
+  - name: 需要滑块但已完成滑块验证边界放行
+    kind: boundary
+    given: { reg_captcha_required: true, captcha_verified: true }
+    expect: PASS

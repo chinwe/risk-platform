@@ -16,6 +16,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
+	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
@@ -27,6 +28,7 @@ type HTTPServer struct {
 	ingestor       *feature.Ingestor
 	dbsc           *dbsc.Verifier
 	agentGov       *agentgov.Governor
+	regFunnel      *regfunnel.Manager
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -63,6 +65,10 @@ func (s *HTTPServer) SetAgentGovernor(gov *agentgov.Governor) {
 	s.agentGov = gov
 }
 
+func (s *HTTPServer) SetRegFunnel(mgr *regfunnel.Manager) {
+	s.regFunnel = mgr
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -86,6 +92,9 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agent/approvals/approve", s.handleAgentApprovalApprove)
 	mux.HandleFunc("POST /v1/agent/approvals/deny", s.handleAgentApprovalDeny)
 	mux.HandleFunc("GET /v1/agent/approvals/{id}", s.handleAgentApprovalGet)
+	mux.HandleFunc("POST /v1/auth/reg/otp/issue", s.handleRegOTPIssue)
+	mux.HandleFunc("POST /v1/auth/reg/otp/verify", s.handleRegOTPVerify)
+	mux.HandleFunc("POST /v1/auth/reg/stage/consume", s.handleRegStageConsume)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -445,6 +454,107 @@ func writeAgentGovError(w http.ResponseWriter, err error) {
 	}
 }
 
+
+func (s *HTTPServer) handleRegOTPIssue(w http.ResponseWriter, r *http.Request) {
+	if s.regFunnel == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID         string `json:"tenantId"`
+		Channel          string `json:"channel"`
+		Target           string `json:"target"`
+		Code             string `json:"code"`
+		SendSessionToken string `json:"sendSessionToken"`
+		IP24             string `json:"ip24"`
+		DeviceID         string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	res, err := s.regFunnel.IssueOTP(r.Context(), req.TenantID, req.Channel, req.Target, req.Code, req.SendSessionToken, req.IP24, req.DeviceID)
+	if err != nil {
+		writeRegFunnelError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (s *HTTPServer) handleRegOTPVerify(w http.ResponseWriter, r *http.Request) {
+	if s.regFunnel == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID string `json:"tenantId"`
+		Channel  string `json:"channel"`
+		Target   string `json:"target"`
+		Code     string `json:"code"`
+		IP24     string `json:"ip24"`
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	res, err := s.regFunnel.VerifyOTP(r.Context(), req.TenantID, req.Channel, req.Target, req.Code, req.IP24, req.DeviceID)
+	if err != nil {
+		writeRegFunnelError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (s *HTTPServer) handleRegStageConsume(w http.ResponseWriter, r *http.Request) {
+	if s.regFunnel == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID      string `json:"tenantId"`
+		RegStageToken string `json:"regStageToken"`
+		IP24          string `json:"ip24"`
+		DeviceID      string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	ok, err := s.regFunnel.ValidateStageToken(r.Context(), req.TenantID, req.RegStageToken, req.IP24, req.DeviceID, true)
+	if err != nil {
+		writeRegFunnelError(w, err)
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "stage_token_invalid")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"consumed": true,
+	})
+}
+
+func writeRegFunnelError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, regfunnel.ErrInvalidRequest):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, regfunnel.ErrOTPBurned):
+		writeJSONError(w, http.StatusTooManyRequests, "otp_burned")
+	case errors.Is(err, regfunnel.ErrOTPInvalid):
+		writeJSONError(w, http.StatusUnauthorized, "otp_invalid")
+	case errors.Is(err, regfunnel.ErrOTPNotFoundOrExpired):
+		writeJSONError(w, http.StatusUnauthorized, "otp_not_found_or_expired")
+	case errors.Is(err, regfunnel.ErrStageTokenInvalid):
+		writeJSONError(w, http.StatusUnauthorized, "stage_token_invalid")
+	default:
+		writeJSONError(w, http.StatusServiceUnavailable, "regfunnel_unavailable")
+	}
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -477,6 +587,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.agentGov != nil {
 		_, _ = w.Write([]byte(s.agentGov.PrometheusMetrics()))
+	}
+	if s.regFunnel != nil {
+		_, _ = w.Write([]byte(s.regFunnel.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))

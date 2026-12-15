@@ -16,6 +16,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
+	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
@@ -26,6 +27,7 @@ type Config struct {
 	SSFSignals    ssf.SignalStore
 	DBSCStore     dbsc.Store
 	AgentGov      *agentgov.Governor
+	RegFunnel     *regfunnel.Manager
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -48,6 +50,7 @@ type FeatureProvider struct {
 	ssfSignals    ssf.SignalStore
 	dbscStore     dbsc.Store
 	agentGov      *agentgov.Governor
+	regFunnel     *regfunnel.Manager
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -89,6 +92,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		ssfSignals:    cfg.SSFSignals,
 		dbscStore:     cfg.DBSCStore,
 		agentGov:      cfg.AgentGov,
+		regFunnel:     cfg.RegFunnel,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -117,6 +121,13 @@ func (p *FeatureProvider) SetAgentGovernor(gov *agentgov.Governor) {
 		return
 	}
 	p.agentGov = gov
+}
+
+func (p *FeatureProvider) SetRegFunnel(mgr *regfunnel.Manager) {
+	if p == nil {
+		return
+	}
+	p.regFunnel = mgr
 }
 
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
@@ -171,6 +182,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 				base["agent_delegation_depth"] = depth
 				base["agent_scope_escalated"] = escalated
 				base["agent_hitl_approved"] = approved
+			}
+			if err := p.applyRegFunnel(ctx, eventType, req, base); err != nil {
+				return nil, err
 			}
 			return mergeFeatures(base, req.Features), nil
 		}
@@ -250,6 +264,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		fetched["agent_scope_escalated"] = escalated
 		fetched["agent_hitl_approved"] = approved
 	}
+	if err := p.applyRegFunnel(fetchCtx, eventType, req, fetched); err != nil {
+		return nil, err
+	}
 
 	return mergeFeatures(fetched, req.Features), nil
 }
@@ -323,4 +340,36 @@ func mergeFeatures(base, overrides map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func (p *FeatureProvider) applyRegFunnel(ctx context.Context, eventType string, req service.DecideRequest, out map[string]any) error {
+	if p == nil || p.regFunnel == nil {
+		return nil
+	}
+	switch eventType {
+	case "auth.reg_sms_send":
+		rfCtx, rfCancel := context.WithTimeout(ctx, p.sourceTimeout)
+		defer rfCancel()
+		token := service.PayloadString(req.Payload, "regStageToken")
+		ip24 := service.PayloadString(req.Payload, "ip24")
+		devID := service.PayloadString(req.Payload, "deviceId")
+		valid, err := p.regFunnel.ValidateStageToken(rfCtx, req.TenantID, token, ip24, devID, false)
+		if err != nil {
+			return err
+		}
+		out["reg_stage_valid"] = valid
+	case "auth.reg_email_send":
+		rfCtx, rfCancel := context.WithTimeout(ctx, p.sourceTimeout)
+		defer rfCancel()
+		sessTok := service.PayloadString(req.Payload, "sendSessionToken")
+		email := service.PayloadString(req.Payload, "email")
+		ip24 := service.PayloadString(req.Payload, "ip24")
+		devID := service.PayloadString(req.Payload, "deviceId")
+		assess, err := p.regFunnel.EvaluateSendCaptcha(rfCtx, req.TenantID, sessTok, email, ip24, devID)
+		if err != nil {
+			return err
+		}
+		out["reg_captcha_required"] = assess.CaptchaRequired
+	}
+	return nil
 }
