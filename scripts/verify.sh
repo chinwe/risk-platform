@@ -419,6 +419,63 @@ if [[ "$SSF_OK_CODE" != "202" ]]; then
   exit 1
 fi
 
+SSF_R12_OUT="${EVIDENCE_DIR}/last_evaluate_r12.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-ssf-r12","subjectType":"user","subjectId":"u_verify","tenantId":"default","action":"session.refresh","eventType":"session.refresh","sid":"sid-verify-r12","features":{}}' \
+  > "$SSF_R12_OUT"
+run_gate "live_http_surface" python3 - "$SSF_R12_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "CHALLENGE", f"expected CHALLENGE for R-12 after SSF session-revoked, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"expected CREDENTIAL_RISK, got {d}"
+PY
+
+SSF_RISC_SET="$(python3 - <<'PY'
+import base64, hashlib, hmac, json, time
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+hdr = b64u(json.dumps({"alg": "HS256", "typ": "secevent+jwt"}, separators=(",", ":")).encode())
+claims = {
+    "iss": "https://idp.example.com",
+    "iat": int(time.time()),
+    "jti": "verify-ssf-risc-jti-1",
+    "aud": "https://risk-service.local/v1/signals/ssf",
+    "sub_id": {"format": "opaque", "id": "u_verify_risc", "tenant_id": "t_ssf"},
+    "events": {
+        "https://schemas.openid.net/secevent/risc/event-type/account-compromised": {
+            "reason": "verify_script_risc"
+        }
+    }
+}
+payload = b64u(json.dumps(claims, separators=(",", ":")).encode())
+signing_input = f"{hdr}.{payload}".encode()
+sig = b64u(hmac.new(b"verify-ssf-secret", signing_input, hashlib.sha256).digest())
+print(f"{hdr}.{payload}.{sig}")
+PY
+)"
+SSF_RISC_CODE="$(curl -sS -o "${EVIDENCE_DIR}/last_ssf_risc.txt" -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/v1/signals/ssf" \
+  -H 'Content-Type: application/secevent+jwt' \
+  --data-raw "$SSF_RISC_SET")"
+if [[ "$SSF_RISC_CODE" != "202" ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] POST /v1/signals/ssf RISC SET expected 202, got ${SSF_RISC_CODE}" >&2
+  exit 1
+fi
+
+SSF_R11_OUT="${EVIDENCE_DIR}/last_evaluate_r11.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-ssf-r11","subjectType":"user","subjectId":"u_verify_risc","tenantId":"t_ssf","action":"session.refresh","eventType":"session.refresh","sid":"sid-verify-r11","features":{}}' \
+  > "$SSF_R11_OUT"
+run_gate "live_http_surface" python3 - "$SSF_R11_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "REJECT", f"expected REJECT for R-11 after RISC account-compromised, got {d}"
+assert d["reasonCategory"] == "CREDENTIAL_RISK", f"expected CREDENTIAL_RISK, got {d}"
+PY
+
 SSF_SIG="${SSF_SET##*.}"; if [[ "${SSF_SIG:0:1}" == "A" ]]; then SSF_TAMPERED="${SSF_SET%.*}.Z${SSF_SIG:1}"; else SSF_TAMPERED="${SSF_SET%.*}.A${SSF_SIG:1}"; fi
 SSF_BAD_OUT="${EVIDENCE_DIR}/last_ssf_bad.json"
 SSF_BAD_CODE="$(curl -sS -o "$SSF_BAD_OUT" -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/v1/signals/ssf" \
