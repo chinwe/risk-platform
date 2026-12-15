@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/chinwe/risk-platform/internal/engine"
+	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
@@ -18,6 +20,7 @@ type HTTPServer struct {
 	svc            *service.RiskDecideService
 	replay         *engine.ReplayService
 	ssf            *ssf.Receiver
+	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
 	metricsSources []func() string
@@ -25,8 +28,9 @@ type HTTPServer struct {
 
 func NewHTTPServer(svc *service.RiskDecideService) *HTTPServer {
 	s := &HTTPServer{
-		svc:    svc,
-		replay: engine.NewReplayService(svc.Engine()),
+		svc:         svc,
+		replay:      engine.NewReplayService(svc.Engine()),
+		evalLatency: metrics.NewHistogram(metrics.DefaultLatencyBuckets),
 	}
 	s.ready.Store(true)
 	return s
@@ -75,7 +79,9 @@ func (s *HTTPServer) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid_json"}`, http.StatusBadRequest)
 		return
 	}
+	start := time.Now()
 	view := s.svc.Evaluate(r.Context(), req, 0)
+	s.evalLatency.Observe(time.Since(start))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(view)
 }
@@ -151,6 +157,7 @@ func (s *HTTPServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = w.Write([]byte(s.evalLatency.Render("risk_evaluate_duration_seconds", "Latency distribution of /v1/risk/evaluate requests in seconds")))
 	_, _ = w.Write([]byte(s.svc.Engine().PrometheusMetrics()))
 	if router := s.svc.Router(); router != nil {
 		_, _ = w.Write([]byte(router.PrometheusMetrics()))
