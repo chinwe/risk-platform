@@ -800,6 +800,110 @@ with urllib.request.urlopen(base + "/metrics", timeout=5) as mresp:
 assert 'risk_dbsc_ops_total{op="register"} 1' in metrics_txt, "missing risk_dbsc_ops_total register metric"
 PY
 
+AGENT_GOV_PORT="$PORT" run_gate "live_http_surface" python3 - "$PORT" <<'PY'
+import json, sys, time, urllib.error, urllib.request
+
+port = sys.argv[1]
+base = f"http://127.0.0.1:{port}"
+
+def req_json(path, payload=None, method="POST"):
+    data = None if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+exp = int(time.time()) + 600
+
+st, d_esc = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-agent-esc",
+    "subjectType": "agent",
+    "subjectId": "agent_verify_1",
+    "tenantId": "t_A",
+    "action": "agent.tool_call",
+    "eventType": "agent.tool_call",
+    "sid": "sid-verify-agent-esc",
+    "payload": {
+        "toolName": "delete_nvr_footage",
+        "argsHash": "sha256:verify-esc",
+        "delegationChain": [
+            {"actorId": "u_1", "subjectId": "agent_verify_1", "scopes": ["read:cam"], "expiresAt": exp},
+            {"actorId": "agent_bad", "subjectId": "agent_verify_1", "scopes": ["read:cam", "delete:nvr"], "expiresAt": exp},
+        ],
+    },
+    "features": {"agent_sensitive_tool": True, "dpop_bound": True},
+})
+assert st == 200 and d_esc["effect"] == "REJECT" and d_esc["reasonCategory"] == "CREDENTIAL_RISK", f"expected R-13 REJECT on scope escalation, got {d_esc}"
+
+valid_payload = {
+    "toolName": "delete_nvr_footage",
+    "argsHash": "sha256:verify-hitl",
+    "delegationChain": [
+        {"actorId": "u_1", "subjectId": "agent_verify_1", "scopes": ["read:cam", "delete:nvr"], "expiresAt": exp},
+        {"actorId": "agent_ok", "subjectId": "agent_verify_1", "scopes": ["delete:nvr"], "expiresAt": exp},
+    ],
+}
+st, d_chal = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-agent-chal",
+    "subjectType": "agent",
+    "subjectId": "agent_verify_1",
+    "tenantId": "t_A",
+    "action": "agent.tool_call",
+    "eventType": "agent.tool_call",
+    "sid": "sid-verify-agent-chal",
+    "payload": valid_payload,
+    "features": {"agent_sensitive_tool": True, "dpop_bound": False, "agent_tool_call_cnt_1m": 1},
+})
+assert st == 200 and d_chal["effect"] == "CHALLENGE" and d_chal["reasonCategory"] == "DEVICE_RISK", f"expected R-08 CHALLENGE before HITL, got {d_chal}"
+
+st, created = req_json("/v1/agent/approvals", {
+    "tenantId": "t_A",
+    "subjectId": "agent_verify_1",
+    "toolName": "delete_nvr_footage",
+    "argsHash": "sha256:verify-hitl",
+    "reason": "verify gate cleanup",
+})
+assert st == 201 and created["status"] == "PENDING", f"expected 201 PENDING approval, got {st} {created}"
+aid = created["approvalId"]
+
+st, self_err = req_json("/v1/agent/approvals/approve", {
+    "tenantId": "t_A",
+    "approvalId": aid,
+    "approverId": "agent_verify_1",
+})
+assert st == 403, f"expected 403 on self-approval, got {st} {self_err}"
+
+st, approved = req_json("/v1/agent/approvals/approve", {
+    "tenantId": "t_A",
+    "approvalId": aid,
+    "approverId": "sec_ops_verify",
+})
+assert st == 200 and approved["status"] == "APPROVED", f"expected 200 APPROVED, got {st} {approved}"
+
+st, d_pass = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-agent-pass",
+    "subjectType": "agent",
+    "subjectId": "agent_verify_1",
+    "tenantId": "t_A",
+    "action": "agent.tool_call",
+    "eventType": "agent.tool_call",
+    "sid": "sid-verify-agent-pass",
+    "payload": valid_payload,
+    "features": {"agent_sensitive_tool": True, "dpop_bound": False, "agent_tool_call_cnt_1m": 1},
+})
+assert st == 200 and d_pass["effect"] == "PASS", f"expected PASS after HITL approval, got {d_pass}"
+
+with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
+    metrics_txt = resp.read().decode()
+assert 'risk_agent_gov_total{op="chain_escalated"} 1' in metrics_txt, "missing risk_agent_gov_total chain_escalated"
+assert 'risk_agent_gov_total{op="hitl_approved"} 1' in metrics_txt, "missing risk_agent_gov_total hitl_approved"
+assert 'risk_agent_gov_total{op="hitl_matched"} 1' in metrics_txt, "missing risk_agent_gov_total hitl_matched"
+PY
+
+
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
