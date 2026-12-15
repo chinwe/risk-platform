@@ -107,3 +107,6 @@ redis.call('PFADD', KEYS[1], member)
 redis.call('EXPIRE', KEYS[1], ttl)
 return redis.call('PFCOUNT', unpack(KEYS))
 `
+
+// RedisHLLWindowCountLua reads the union distinct cardinality across 1m HLL bucket keys without mutating state.
+const RedisHLLWindowCountLua = `return redis.call('PFCOUNT', unpack(KEYS))`

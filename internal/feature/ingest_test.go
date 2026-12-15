@@ -294,3 +294,191 @@ func TestIngestorRetryAfterBackendFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupHLLSpecKeysAndGroupResolution(t *testing.T) {
+	spec, ok := LookupHLLSpec("auth.login")
+	if !ok || spec.FeatureKey != "login_fail_accounts_ip24" || spec.BucketSec != 60 || spec.WindowSec != 3600 {
+		t.Fatalf("unexpected auth.login HLLSpec: ok=%v spec=%+v", ok, spec)
+	}
+	if smsSpec, ok := LookupHLLSpec("sms.send"); !ok || smsSpec.FeatureKey != "sms_distinct_phone_ip" {
+		t.Fatalf("unexpected sms.send HLLSpec: ok=%v spec=%+v", ok, smsSpec)
+	}
+	if authSMSSpec, ok := LookupHLLSpec("auth.sms_send"); !ok || authSMSSpec.FeatureKey != "sms_distinct_phone_ip" {
+		t.Fatalf("unexpected auth.sms_send HLLSpec: ok=%v spec=%+v", ok, authSMSSpec)
+	}
+	if devSpec, ok := LookupHLLSpec("device.credential_auth"); !ok || devSpec.FeatureKey != "dev_cred_fail_distinct_sn_ip" || devSpec.WindowSec != 600 {
+		t.Fatalf("unexpected device.credential_auth HLLSpec: ok=%v spec=%+v", ok, devSpec)
+	}
+	if _, ok := LookupHLLSpec("agent.tool_call"); ok {
+		t.Fatalf("did not expect HLLSpec for agent.tool_call")
+	}
+
+	keys := HLLBucketKeys("t_A", "203.0.113.0/24", spec.FeatureKey, spec, 1700000059)
+	if len(keys) != 60 {
+		t.Fatalf("expected 60 1m buckets for 3600s window, got %d", len(keys))
+	}
+	wantTag := "{t_A:203.0.113.0/24:login_fail_accounts_ip24}"
+	if keys[0] != "risk:hll:"+wantTag+":1700000040" {
+		t.Fatalf("unexpected KEYS[1]: %q", keys[0])
+	}
+	if keys[59] != "risk:hll:"+wantTag+":1699996500" {
+		t.Fatalf("unexpected KEYS[60]: %q", keys[59])
+	}
+	for i, k := range keys {
+		if !strings.Contains(k, wantTag) {
+			t.Fatalf("bucket %d missing hash tag %q: %q", i, wantTag, k)
+		}
+	}
+
+	if got := ResolveHLLGroup(spec, map[string]any{"ip24": " 203.0.113.0/24 ", "ip": "203.0.113.9"}); got != "203.0.113.0/24" {
+		t.Fatalf("expected ip24 precedence, got %q", got)
+	}
+	if got := ResolveHLLGroup(spec, map[string]any{"ip": " 198.51.100.7 "}); got != "198.51.100.7" {
+		t.Fatalf("expected ip fallback, got %q", got)
+	}
+	if got := ResolveHLLGroup(spec, map[string]any{"ip24": "   "}); got != "" {
+		t.Fatalf("expected empty group for blank payload key, got %q", got)
+	}
+}
+
+func TestMemoryWindowStoreHLLBucketsAndExpiry(t *testing.T) {
+	store := NewMemoryWindowStore()
+	spec, _ := LookupHLLSpec("device.credential_auth") // 60s buckets, 600s window (10 buckets)
+	group := "198.51.100.9"
+
+	k1 := HLLBucketKeys("t_A", group, spec.FeatureKey, spec, 1020)
+	cnt, err := store.AddHLL(context.Background(), k1, "sn_1", 720, 1020)
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected cnt=1, got %d err=%v", cnt, err)
+	}
+	// Duplicate member in same bucket does not increase cardinality.
+	cnt, err = store.AddHLL(context.Background(), k1, "sn_1", 720, 1020)
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected dedup cnt=1, got %d err=%v", cnt, err)
+	}
+
+	// Add sn_2 at t=1140 (different 1m bucket); union should be 2.
+	k2 := HLLBucketKeys("t_A", group, spec.FeatureKey, spec, 1140)
+	cnt, err = store.AddHLL(context.Background(), k2, "sn_2", 720, 1140)
+	if err != nil || cnt != 2 {
+		t.Fatalf("expected union cnt=2, got %d err=%v", cnt, err)
+	}
+
+	// At t=1620, window covers [1080..1620], so bucket 1020 has expired, leaving only sn_2.
+	k3 := HLLBucketKeys("t_A", group, spec.FeatureKey, spec, 1620)
+	if got := store.CountHLL(k3); got != 1 {
+		t.Fatalf("expected 1 after bucket 1020 expired, got %d", got)
+	}
+}
+
+type flakyHLLBackend struct {
+	calls atomic.Int64
+}
+
+func (f *flakyHLLBackend) AddHLL(_ context.Context, _ []string, _ string, _ int, _ int64) (int64, error) {
+	if f.calls.Add(1) == 1 {
+		return 0, errors.New("temporary hll outage")
+	}
+	return 1, nil
+}
+
+func TestIngestorHLLDedupIdempotencyAndRetryOnFailure(t *testing.T) {
+	if _, err := ValidateIngestEvent(IngestEvent{
+		EventID:       "e1",
+		TenantID:      "t_A",
+		SubjectID:     "u_1",
+		EventType:     "auth.login",
+		DistinctGroup: "203.0.113.0:24",
+	}); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("expected ErrInvalidEvent for colon in distinctGroup, got %v", err)
+	}
+	if _, err := ValidateIngestEvent(IngestEvent{
+		EventID:        "e1",
+		TenantID:       "t_A",
+		SubjectID:      "u_1",
+		EventType:      "auth.login",
+		DistinctMember: strings.Repeat("a", 513),
+	}); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("expected ErrInvalidEvent for oversized distinctMember, got %v", err)
+	}
+
+	now := time.Unix(1700000000, 0)
+	store := NewMemoryWindowStore()
+	inv := &recordingInvalidator{}
+	ing := NewIngestor(IngestorConfig{
+		Backend:     store,
+		HLL:         store,
+		Invalidator: inv,
+		NowFunc:     func() time.Time { return now },
+	})
+
+	// Ingest two distinct accounts and one duplicate account on the same /24.
+	r1, err := ing.Ingest(context.Background(), IngestEvent{
+		EventID:        "ev_hll_1",
+		TenantID:       "t_A",
+		SubjectID:      "u_1",
+		EventType:      "auth.login",
+		DistinctGroup:  "203.0.113.0/24",
+		DistinctMember: "u_1",
+	})
+	if err != nil || r1.DistinctFeatureKey != "login_fail_accounts_ip24" || r1.DistinctCount != 1 {
+		t.Fatalf("unexpected r1: %+v err=%v", r1, err)
+	}
+	r2, err := ing.Ingest(context.Background(), IngestEvent{
+		EventID:        "ev_hll_2",
+		TenantID:       "t_A",
+		SubjectID:      "u_1",
+		EventType:      "auth.login",
+		DistinctGroup:  "203.0.113.0/24",
+		DistinctMember: "u_1",
+	})
+	if err != nil || r2.DistinctCount != 1 || r2.Duplicate {
+		t.Fatalf("expected deduped distinctCount=1, got %+v err=%v", r2, err)
+	}
+	r3, err := ing.Ingest(context.Background(), IngestEvent{
+		EventID:        "ev_hll_3",
+		TenantID:       "t_A",
+		SubjectID:      "u_2",
+		EventType:      "auth.login",
+		DistinctGroup:  "203.0.113.0/24",
+		DistinctMember: "u_2",
+	})
+	if err != nil || r3.DistinctCount != 2 {
+		t.Fatalf("expected distinctCount=2, got %+v err=%v", r3, err)
+	}
+
+	// Idempotent replay of ev_hll_3 returns cached DistinctCount without re-writing.
+	r3Dup, err := ing.Ingest(context.Background(), IngestEvent{
+		EventID:        "ev_hll_3",
+		TenantID:       "t_A",
+		SubjectID:      "u_2",
+		EventType:      "auth.login",
+		DistinctGroup:  "203.0.113.0/24",
+		DistinctMember: "u_2",
+	})
+	if err != nil || !r3Dup.Duplicate || r3Dup.DistinctCount != 2 {
+		t.Fatalf("expected duplicate with distinctCount=2, got %+v err=%v", r3Dup, err)
+	}
+
+	// HLL backend failure must return ErrIngestUnavailable and NOT cache in idempotency map.
+	flakyIng := NewIngestor(IngestorConfig{
+		Backend: NewMemoryWindowStore(),
+		HLL:     &flakyHLLBackend{},
+		NowFunc: func() time.Time { return now },
+	})
+	evFail := IngestEvent{
+		EventID:        "ev_hll_retry",
+		TenantID:       "t_A",
+		SubjectID:      "u_1",
+		EventType:      "auth.login",
+		DistinctGroup:  "203.0.113.0/24",
+		DistinctMember: "u_1",
+	}
+	if _, err := flakyIng.Ingest(context.Background(), evFail); !errors.Is(err, ErrIngestUnavailable) {
+		t.Fatalf("expected ErrIngestUnavailable on HLL failure, got %v", err)
+	}
+	retryRes, err := flakyIng.Ingest(context.Background(), evFail)
+	if err != nil || retryRes.Duplicate || retryRes.DistinctCount != 1 {
+		t.Fatalf("expected retry to succeed non-duplicate with distinctCount=1, got %+v err=%v", retryRes, err)
+	}
+}
