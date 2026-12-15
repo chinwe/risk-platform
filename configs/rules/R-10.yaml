@@ -1,0 +1,42 @@
+id: R-10
+name: NVR_DEVICE_PROVISION_HIJACK
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-2.1]
+desc: NVR/IPC 设备纳管劫持：缺少有效 mTLS 硬件证书时的跨主重绑或高频批量绑定尝试
+
+when:
+  event: device.provision
+
+features:
+  - dev_bind_attempt_cnt_uid
+  - dev_rebind_owner_changed
+  - dev_mtls_cert_valid
+
+expr: "(dev_rebind_owner_changed == true and not dev_mtls_cert_valid) or (jgte(dev_bind_attempt_cnt_uid, 15) and not dev_mtls_cert_valid)"
+
+priority: 90
+score: 65
+decision: CHALLENGE
+short_circuit: false
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P2, dedup: 5m }
+
+tests:
+  - name: nvr_rebind_owner_changed_without_mtls_hit
+    kind: hit
+    given: { dev_bind_attempt_cnt_uid: 1, dev_rebind_owner_changed: true, dev_mtls_cert_valid: false }
+    expect: CHALLENGE
+  - name: nvr_valid_mtls_normal_bind_miss
+    kind: miss
+    given: { dev_bind_attempt_cnt_uid: 2, dev_rebind_owner_changed: false, dev_mtls_cert_valid: true }
+    expect: PASS
+  - name: nvr_high_bind_count_without_mtls_boundary
+    kind: boundary
+    given: { dev_bind_attempt_cnt_uid: 20, dev_rebind_owner_changed: false, dev_mtls_cert_valid: false }
+    expect: CHALLENGE

@@ -20,6 +20,8 @@ func TestLookupWindowSpecAndKey(t *testing.T) {
 		{"auth.sms_send", WindowSpec{FeatureKey: "sms_send_cnt_phone", BucketSec: 10, WindowSec: 3600}},
 		{"video.play", WindowSpec{FeatureKey: "ticket_issue_cnt_uid", BucketSec: 10, WindowSec: 3600}},
 		{"agent.tool_call", WindowSpec{FeatureKey: "agent_tool_call_cnt_1m", BucketSec: 10, WindowSec: 60}},
+		{"device.credential_auth", WindowSpec{FeatureKey: "dev_cred_fail_sn", BucketSec: 10, WindowSec: 600}},
+		{"device.provision", WindowSpec{FeatureKey: "dev_bind_attempt_cnt_uid", BucketSec: 10, WindowSec: 600}},
 		{"unknown.event", WindowSpec{FeatureKey: "deny_cnt_uid", BucketSec: 10, WindowSec: 300}},
 	}
 	for _, tc := range cases {

@@ -1,0 +1,46 @@
+id: R-09-PRO
+name: DEVICE_CREDENTIAL_STUFFING_PRO_INSTALLER
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-1.1, AT2-1.2]
+desc: B-end PRO installer override for R-09 with higher multi-SN commissioning thresholds and CHALLENGE effect
+overrides_rule: R-09
+scope:
+  tenant_tiers: [pro_installer]
+
+when:
+  event: device.credential_auth
+  filter: "payload.result == 'fail'"
+
+features:
+  - dev_cred_fail_sn
+  - dev_cred_fail_distinct_sn_ip
+  - asn_type
+
+expr: "jgte(dev_cred_fail_sn, 30) and (jgte(dev_cred_fail_distinct_sn_ip, 20) or asn_type in ['idc', 'proxy'])"
+
+priority: 95
+score: 55
+decision: CHALLENGE
+short_circuit: true
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P3, dedup: 10m }
+
+tests:
+  - name: pro_installer_device_stuffing_hit
+    kind: hit
+    given: { dev_cred_fail_sn: 40, dev_cred_fail_distinct_sn_ip: 25, asn_type: broadband }
+    expect: CHALLENGE
+  - name: pro_installer_device_commissioning_miss
+    kind: miss
+    given: { dev_cred_fail_sn: 15, dev_cred_fail_distinct_sn_ip: 8, asn_type: broadband }
+    expect: PASS
+  - name: pro_installer_idc_source_boundary
+    kind: boundary
+    given: { dev_cred_fail_sn: 35, dev_cred_fail_distinct_sn_ip: 1, asn_type: idc }
+    expect: CHALLENGE

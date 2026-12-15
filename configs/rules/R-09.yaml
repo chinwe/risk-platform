@@ -1,0 +1,43 @@
+id: R-09
+name: DEVICE_CREDENTIAL_STUFFING
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-1.1, AT2-1.2]
+desc: 设备凭证撞库与爆破：单 SN 认证失败激增且伴随同 IP 多 SN 扫描或 IDC/代理来源
+
+when:
+  event: device.credential_auth
+  filter: "payload.result == 'fail'"
+
+features:
+  - dev_cred_fail_sn
+  - dev_cred_fail_distinct_sn_ip
+  - asn_type
+
+expr: "jgte(dev_cred_fail_sn, 10) and (jgte(dev_cred_fail_distinct_sn_ip, 5) or asn_type in ['idc', 'proxy'])"
+
+priority: 95
+score: 75
+decision: REJECT
+short_circuit: true
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - block_ip: { duration: 15m }
+  - alert: { channel: security_oncall, level: P2, dedup: 5m }
+
+tests:
+  - name: device_credential_stuffing_hit
+    kind: hit
+    given: { dev_cred_fail_sn: 15, dev_cred_fail_distinct_sn_ip: 8, asn_type: broadband }
+    expect: REJECT
+  - name: device_credential_normal_miss
+    kind: miss
+    given: { dev_cred_fail_sn: 3, dev_cred_fail_distinct_sn_ip: 1, asn_type: broadband }
+    expect: PASS
+  - name: device_credential_single_dim_boundary
+    kind: boundary
+    given: { dev_cred_fail_sn: 12, dev_cred_fail_distinct_sn_ip: 1, asn_type: broadband }
+    expect: PASS

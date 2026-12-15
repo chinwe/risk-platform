@@ -1,0 +1,45 @@
+id: R-10-PRO
+name: NVR_DEVICE_PROVISION_PRO_INSTALLER
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-2.1]
+desc: B-end PRO installer override for R-10 allowing batch commissioning up to 80 while still challenging unverified owner rebind
+overrides_rule: R-10
+scope:
+  tenant_tiers: [pro_installer]
+
+when:
+  event: device.provision
+
+features:
+  - dev_bind_attempt_cnt_uid
+  - dev_rebind_owner_changed
+  - dev_mtls_cert_valid
+
+expr: "(dev_rebind_owner_changed == true and not dev_mtls_cert_valid) or (jgte(dev_bind_attempt_cnt_uid, 80) and not dev_mtls_cert_valid)"
+
+priority: 90
+score: 55
+decision: CHALLENGE
+short_circuit: false
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P3, dedup: 10m }
+
+tests:
+  - name: pro_installer_rebind_owner_without_mtls_hit
+    kind: hit
+    given: { dev_bind_attempt_cnt_uid: 1, dev_rebind_owner_changed: true, dev_mtls_cert_valid: false }
+    expect: CHALLENGE
+  - name: pro_installer_batch_commissioning_miss
+    kind: miss
+    given: { dev_bind_attempt_cnt_uid: 25, dev_rebind_owner_changed: false, dev_mtls_cert_valid: false }
+    expect: PASS
+  - name: pro_installer_high_batch_without_mtls_boundary
+    kind: boundary
+    given: { dev_bind_attempt_cnt_uid: 95, dev_rebind_owner_changed: false, dev_mtls_cert_valid: false }
+    expect: CHALLENGE

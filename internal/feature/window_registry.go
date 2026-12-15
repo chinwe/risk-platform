@@ -16,11 +16,13 @@ var defaultWindowSpec = WindowSpec{
 }
 
 var eventWindowSpecs = map[string]WindowSpec{
-	"auth.login":      {FeatureKey: "login_fail_cnt_uid", BucketSec: 10, WindowSec: 300},
-	"sms.send":        {FeatureKey: "sms_send_cnt_phone", BucketSec: 10, WindowSec: 3600},
-	"auth.sms_send":   {FeatureKey: "sms_send_cnt_phone", BucketSec: 10, WindowSec: 3600},
-	"video.play":      {FeatureKey: "ticket_issue_cnt_uid", BucketSec: 10, WindowSec: 3600},
-	"agent.tool_call": {FeatureKey: "agent_tool_call_cnt_1m", BucketSec: 10, WindowSec: 60},
+	"auth.login":             {FeatureKey: "login_fail_cnt_uid", BucketSec: 10, WindowSec: 300},
+	"sms.send":               {FeatureKey: "sms_send_cnt_phone", BucketSec: 10, WindowSec: 3600},
+	"auth.sms_send":          {FeatureKey: "sms_send_cnt_phone", BucketSec: 10, WindowSec: 3600},
+	"video.play":             {FeatureKey: "ticket_issue_cnt_uid", BucketSec: 10, WindowSec: 3600},
+	"agent.tool_call":        {FeatureKey: "agent_tool_call_cnt_1m", BucketSec: 10, WindowSec: 60},
+	"device.credential_auth": {FeatureKey: "dev_cred_fail_sn", BucketSec: 10, WindowSec: 600},
+	"device.provision":       {FeatureKey: "dev_bind_attempt_cnt_uid", BucketSec: 10, WindowSec: 600},
 }
 
 // LookupWindowSpec returns the canonical sliding-window specification for an event type.

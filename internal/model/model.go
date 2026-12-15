@@ -89,8 +89,13 @@ func ClassifyAction(action string) RiskAction {
 			return ActionSensitive
 		}
 	}
-	if strings.HasPrefix(a, "device:provision") || strings.HasPrefix(a, "device:register") || strings.HasPrefix(a, "device:credential") {
-		return ActionDeviceAccess
+	for _, prefix := range []string{
+		"device:provision", "device:register", "device:credential",
+		"device.provision", "device.register", "device.credential",
+	} {
+		if strings.HasPrefix(a, prefix) {
+			return ActionDeviceAccess
+		}
 	}
 	for _, kw := range []string{":play", ":view", ":list", ":query", ":get", ":read"} {
 		if strings.Contains(a, kw) {

@@ -46,6 +46,30 @@ func TestClassifyActionPostLoginDegradePolicy(t *testing.T) {
 	}
 }
 
+func TestClassifyActionDeviceAccessDegradePolicy(t *testing.T) {
+	deviceActions := []string{
+		"device.credential_auth",
+		"device.provision",
+		"device.register",
+		"device:provision",
+		"device:register",
+		"device:credential",
+	}
+	for _, act := range deviceActions {
+		got := model.ClassifyAction(act)
+		if got != model.ActionDeviceAccess {
+			t.Fatalf("ClassifyAction(%q) = %s, want %s", act, got, model.ActionDeviceAccess)
+		}
+	}
+
+	if v := MatrixVerdict(model.ActionDeviceAccess, StateD1); v.FailClosed || !v.NeedAudit {
+		t.Fatalf("DEVICE_ACCESS in D1 should allow with audit, got %+v", v)
+	}
+	if v := MatrixVerdict(model.ActionDeviceAccess, StateD2); !v.FailClosed || !v.NeedAudit {
+		t.Fatalf("DEVICE_ACCESS in D2 must fail-closed with audit, got %+v", v)
+	}
+}
+
 func TestDegradeStateMachineHysteresisAndHardCap(t *testing.T) {
 	sm := NewStateMachine(Policy{
 		ErrorRateThreshold: 0.05,

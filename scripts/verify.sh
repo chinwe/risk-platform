@@ -300,6 +300,91 @@ d = json.loads(open(sys.argv[1]).read())
 assert d["effect"] == "CHALLENGE" and d["reasonCategory"] == "DEVICE_RISK", f"expected CHALLENGE/DEVICE_RISK after ingest, got {d}"
 PY
 
+DEV_CRED_ING_OUT="${EVIDENCE_DIR}/last_ingest_dev_cred.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/events/ingest" \
+  -H 'Content-Type: application/json' \
+  -d '{"eventId":"verify-dev-cred-1","tenantId":"t_dev","subjectId":"nvr_verify_1","eventType":"device.credential_auth","delta":15}' \
+  > "$DEV_CRED_ING_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_CRED_ING_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["currentCount"] == 15 and d["featureKey"] == "dev_cred_fail_sn" and d["windowSec"] == 600, f"unexpected dev cred ingest: {d}"
+PY
+
+DEV_CRED_CONSUMER_OUT="${EVIDENCE_DIR}/last_evaluate_r09_consumer.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r09-consumer","subjectType":"device","subjectId":"nvr_verify_1","tenantId":"t_dev","tenantTier":"consumer","action":"device.credential_auth","eventType":"device.credential_auth","sid":"sid-verify-r09-c","payload":{"result":"fail"},"features":{"dev_cred_fail_distinct_sn_ip":8,"asn_type":"broadband"}}' \
+  > "$DEV_CRED_CONSUMER_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_CRED_CONSUMER_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-09", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "REJECT" and d["reasonCategory"] == "DEVICE_RISK", f"expected REJECT/DEVICE_RISK for R-09 consumer, got {d}"
+PY
+
+DEV_CRED_PRO_OUT="${EVIDENCE_DIR}/last_evaluate_r09_pro.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r09-pro","subjectType":"device","subjectId":"nvr_verify_1","tenantId":"t_dev","tenantTier":"pro_installer","action":"device.credential_auth","eventType":"device.credential_auth","sid":"sid-verify-r09-p","payload":{"result":"fail"},"features":{"dev_cred_fail_distinct_sn_ip":8,"asn_type":"broadband"}}' \
+  > "$DEV_CRED_PRO_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_CRED_PRO_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-09-PRO", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "PASS", f"expected PASS for R-09-PRO pro_installer, got {d}"
+PY
+
+DEV_PROV_ING_OUT="${EVIDENCE_DIR}/last_ingest_dev_prov.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/events/ingest" \
+  -H 'Content-Type: application/json' \
+  -d '{"eventId":"verify-dev-prov-1","tenantId":"t_dev","subjectId":"u_nvr_verify_1","eventType":"device.provision","delta":20}' \
+  > "$DEV_PROV_ING_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_PROV_ING_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["currentCount"] == 20 and d["featureKey"] == "dev_bind_attempt_cnt_uid" and d["windowSec"] == 600, f"unexpected dev prov ingest: {d}"
+PY
+
+DEV_PROV_CONSUMER_OUT="${EVIDENCE_DIR}/last_evaluate_r10_consumer.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r10-consumer","subjectType":"user","subjectId":"u_nvr_verify_1","tenantId":"t_dev","tenantTier":"consumer","action":"device.provision","eventType":"device.provision","sid":"sid-verify-r10-c","features":{"dev_rebind_owner_changed":false}}' \
+  > "$DEV_PROV_CONSUMER_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_PROV_CONSUMER_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-10", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "CHALLENGE" and d["reasonCategory"] == "DEVICE_RISK", f"expected CHALLENGE/DEVICE_RISK for R-10 consumer, got {d}"
+assert d["challenge"]["method"] == "webauthn" and len(d["challenge"]["alternatives"]) > 0, f"unexpected challenge: {d}"
+PY
+
+DEV_PROV_PRO_OUT="${EVIDENCE_DIR}/last_evaluate_r10_pro.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-r10-pro","subjectType":"user","subjectId":"u_nvr_verify_1","tenantId":"t_dev","tenantTier":"pro_installer","action":"device.provision","eventType":"device.provision","sid":"sid-verify-r10-p","features":{"dev_rebind_owner_changed":false}}' \
+  > "$DEV_PROV_PRO_OUT"
+
+run_gate "live_http_surface" python3 - "$DEV_PROV_PRO_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-10-PRO", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "PASS", f"expected PASS for R-10-PRO pro_installer, got {d}"
+PY
+
 SSF_SET="$(python3 - <<'PY'
 import base64, hashlib, hmac, json, time
 def b64u(b):
@@ -377,15 +462,17 @@ grep -q 'risk_rule_eval_total{rule_id="R-01",outcome="fallback"} 1' "${EVIDENCE_
 grep -q 'risk_rule_eval_total{rule_id="R-01-PRO",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-05",outcome="hit"} 2' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_rule_eval_total{rule_id="R-06",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-09",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_rule_eval_total{rule_id="R-10",outcome="hit"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_policy_route_total{cohort="primary"' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_shadow_eval_total{outcome="diff"' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_policy_reload_total{outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_evaluate_duration_seconds_bucket{le="+Inf"}' "${EVIDENCE_DIR}/last_metrics.txt"
-grep -q 'risk_event_ingest_total{outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_event_ingest_total{outcome="accepted"} 3' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_event_ingest_total{outcome="duplicate"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
-grep -q 'risk_event_ingest_duration_seconds_count 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_event_ingest_duration_seconds_count 3' "${EVIDENCE_DIR}/last_metrics.txt"
 run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_metrics.txt" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
