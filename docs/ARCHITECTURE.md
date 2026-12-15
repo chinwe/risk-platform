@@ -247,6 +247,7 @@ sequenceDiagram
 - **确定性分桶算法**：优先对 `tenantID + "\x00" + subjectID`（两者皆空时退化为 `sid`）计算 `SHA-256`，取大端前 4 字节对 `10000` 取模。同一主体重试与多副本 Pod 路由结果完全一致。
 - **主计数器零污染**：影子评估调用 `evaluateWith(snap.Candidate, in, false)`，`recordCounters = false` 确保主规则集的 `risk_rule_eval_total` 不会被影子流量翻倍污染；影子对比结果仅计入 `risk_shadow_eval_total`、`risk_shadow_diff_total` 并写入内部审计记录 `Decision.Shadow`，不进入外部 `DecisionView`。
 - **`SIGHUP` 双规则集无锁热加载**：收到 `SIGHUP` 后，`cmd/risk-service` 重新读取并编译 Primary（及已配置的 Candidate）目录；仅当全部规则通过编译期门禁后，才调用 `Router.Swap` 原子切换指针并记录 `risk_policy_reload_total{outcome="success"}`。任一读取或门禁失败均记录 `outcome="rejected"`，保持 `/readyz` 健康与旧快照持续服务。
+- **运行时策略路由控制面（`internal/server/admin.go`）**：配置 `-admin-addr` 与 `-admin-token` 后在独立端口启动 `AdminServer`（绝不挂载到数据面 `HTTPServer`），通过 `crypto/subtle.ConstantTimeCompare` 校验 Bearer Token，提供 `GET`/`PUT /admin/v1/policy/routing` 动态调整模式与灰度比例及幂等 `POST /admin/v1/policy/rollback` 一键原子回退 `primary_only`（保留已加载 `Candidate`），变更均记录结构化审计日志与 `risk_admin_routing_change_total` 指标。
 
 ---
 
@@ -327,6 +328,16 @@ sequenceDiagram
 | `GET /readyz` | 就绪探针 | `200 OK` / `503` | 优雅停机阶段置为 `not_ready` 返回 `503` |
 | `GET /metrics` | Prometheus OpenMetrics 暴露 | `200 OK` | `text/plain; version=0.0.4; charset=utf-8` |
 
+#### 控制面 Admin API（`internal/server/admin.go`，独立监听 `-admin-addr`，不挂载于数据面）
+
+所有控制面接口均强制校验 `Authorization: Bearer <admin-token>`（常量时间比对，失败返回 `401 {"error":"unauthorized"}`），请求体上限 `64KB`：
+
+| 方法与路径 | 用途 | 成功状态码 | 关键约束 |
+|---|---|---|---|
+| `GET /admin/v1/policy/routing` | 查询当前策略路由快照状态 | `200 OK` | 返回 `RoutingStateView`（`mode`, `primaryVersion`, `candidateVersion`, `hasCandidate`, `canaryBasisPoints`, `canaryPct`, `shadowNonCanary`） |
+| `PUT /admin/v1/policy/routing` | 运行时无锁切换路由模式与灰度比例 | `200 OK` | 支持 `canaryPct` (`0..100`) 或 `canaryBasisPoints` (`0..10000`) 二选一；非法模式/越界/缺候选集返回 `400` |
+| `POST /admin/v1/policy/rollback` | 一键幂等回退至 `primary_only` | `200 OK` | 可选 `{"actor","reason"}` 请求体；重置 `canaryBasisPoints=0`、`shadowNonCanary=false` 且保留 `Candidate` |
+
 ### CLI 参数与环境变量
 
 #### `cmd/risk-service`
@@ -334,6 +345,8 @@ sequenceDiagram
 | CLI Flag | 环境变量回退 | 默认值 | 说明 |
 |---|---|---|---|
 | `-addr` | — | `:8080` | HTTP 监听地址 |
+| `-admin-addr` | `ADMIN_ADDR` | `""` | 控制面策略路由 Admin HTTP 监听地址（非空时必须同时配置 `-admin-token`） |
+| `-admin-token` | `ADMIN_TOKEN` | `""` | 控制面 Admin API Bearer Token（启用 `-admin-addr` 时必填，空值启动 Fail-Fast） |
 | `-rules-dir` | — | `./configs/rules` | 主规则 YAML 目录 |
 | `-rule-version` | — | `v1.0.0` | 初始主规则集版本 |
 | `-candidate-rules-dir` | `CANDIDATE_RULES_DIR` | `""` | 候选规则 YAML 目录（`shadow`/`canary` 必填） |
@@ -381,13 +394,14 @@ sequenceDiagram
 | `risk_shadow_eval_total` | Counter | `outcome` (`match`/`diff`), `primary_version`, `shadow_version` | `internal/engine/router.go` |
 | `risk_shadow_diff_total` | Counter | `from`, `to`, `primary_version`, `shadow_version` | `internal/engine/router.go` |
 | `risk_policy_reload_total` | Counter | `outcome` (`success`/`rejected`) | `internal/engine/router.go` |
+| `risk_admin_routing_change_total` | Counter | `action` (`update`/`rollback`), `outcome` (`success`/`rejected`/`unauthorized`) | `internal/server/admin.go` |
 | `risk_ssf_signals_total` | Counter | `event_type`, `outcome` (`accepted`/`duplicate`/`rejected`) | `internal/ssf/ssf.go` |
 | `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
 
 ### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
 
-`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 8 大端到端场景：
+`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 9 大端到端场景：
 
 | 测试用例 | 验证范围 |
 |---|---|
@@ -399,6 +413,7 @@ sequenceDiagram
 | `TestE2E_AuditJSONLToRiskReplayCLIGate` | 多类在线决策经 `SIGTERM` 优雅落盘 JSONL -> `risk-replay` 同规则集退出 `0`、收紧候选规则超阈值退出 `1`、缺失输入退出 `2` |
 | `TestE2E_AuthzProbeCLIDemo` | 真实 `authz-probe --demo` 二进制退出码 `1` 并输出 `VULNERABLE` 与 `EXISTENCE_LEAK` 缺陷报告 |
 | `TestE2E_PostLoginDefenseAndFallbackSemantics` | 登录后纵深规则 `R-05`~`R-08` 实时评估 + `FallbackDefault`（`dbsc_bound` 缺省注入）与 `FallbackChallenge`（`login_fail_accounts_ip24` 缺失升级挑战） |
+| `TestE2E_AdminPolicyRoutingAndRollback` | 数据面 `/admin/*` 返回 `404` 隔离、控制面无 Token `401`、Bearer 鉴权在线切换 `canary 100%` 即时生效、幂等 `rollback` 瞬时恢复 `primary_only` 与 `risk_admin_routing_change_total` 指标 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 
