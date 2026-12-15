@@ -8,7 +8,8 @@ Run the read-only preflight before editing, and the canonical verification lever
 
 ```bash
 make doctor   # <1s: Go toolchain, git state, skill frontmatter, arch_check
-make e2e      # ~3s: 8 black-box process-level E2E scenarios under -race
+make e2e      # ~3s: 9 black-box process-level E2E scenarios under -race
+make bench    # ~30s: 5-run engine/router benchmark regression gate + .verify/bench-evidence.json
 make verify   # ~10s: full 6-gate verification + .verify/evidence.json
 ```
 

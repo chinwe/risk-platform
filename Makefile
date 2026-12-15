@@ -1,4 +1,4 @@
-.PHONY: doctor verify loop arch test e2e build run demo docker
+.PHONY: doctor verify loop arch bench test e2e build run demo docker
 
 doctor:
 	bash "$(CURDIR)/scripts/doctor.sh"
@@ -11,6 +11,9 @@ loop:
 
 arch:
 	bash "$(CURDIR)/scripts/arch_check.sh"
+
+bench:
+	bash "$(CURDIR)/scripts/bench_gate.sh"
 
 test:
 	go test -race -v ./...
