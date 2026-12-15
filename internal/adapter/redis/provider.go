@@ -90,9 +90,15 @@ func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
 	if p == nil {
 		return
 	}
-	cacheKey := tenantID + "|" + subjectID + "|" + eventType
+	subjPrefix := tenantID + "|" + subjectID + "|" + eventType + "|"
+	tenantPrefix := tenantID + "|"
+	groupSuffix := "|" + eventType + "|" + subjectID
 	p.cacheMu.Lock()
-	delete(p.cache, cacheKey)
+	for k := range p.cache {
+		if strings.HasPrefix(k, subjPrefix) || (strings.HasPrefix(k, tenantPrefix) && strings.HasSuffix(k, groupSuffix)) {
+			delete(p.cache, k)
+		}
+	}
 	p.cacheMu.Unlock()
 }
 
@@ -105,7 +111,13 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	if eventType == "" {
 		eventType = req.Action
 	}
-	cacheKey := req.TenantID + "|" + req.SubjectID + "|" + eventType
+
+	hllSpec, hasHLLSpec := feature.LookupHLLSpec(eventType)
+	var hllGroup string
+	if hasHLLSpec {
+		hllGroup = feature.ResolveHLLGroup(hllSpec, req.Payload)
+	}
+	cacheKey := req.TenantID + "|" + req.SubjectID + "|" + eventType + "|" + hllGroup
 
 	if p.cacheTTL > 0 {
 		p.cacheMu.RLock()
@@ -125,6 +137,11 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 
 	start := p.nowFunc()
 	val, err := p.runner.EvalInt(fetchCtx, feature.RedisBucketedHashIncrLua, []string{redisKey}, now.Unix(), spec.BucketSec, spec.WindowSec, 0)
+	var hllVal int64
+	if err == nil && hasHLLSpec && hllGroup != "" {
+		hllKeys := feature.HLLBucketKeys(req.TenantID, hllGroup, hllSpec.FeatureKey, hllSpec, now.Unix())
+		hllVal, err = p.runner.EvalInt(fetchCtx, feature.RedisHLLWindowCountLua, hllKeys)
+	}
 	elapsed := p.nowFunc().Sub(start)
 	if elapsed < 0 {
 		elapsed = 0
@@ -141,6 +158,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	p.hitCount.Add(1)
 	fetched := map[string]any{
 		spec.FeatureKey: val,
+	}
+	if hasHLLSpec && hllGroup != "" {
+		fetched[hllSpec.FeatureKey] = hllVal
 	}
 	if p.cacheTTL > 0 {
 		p.cacheMu.Lock()
