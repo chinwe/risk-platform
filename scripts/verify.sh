@@ -585,6 +585,33 @@ curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics_deg
 grep -q 'risk_degrade_state{state="NORMAL"} 1' "${EVIDENCE_DIR}/last_metrics_degrade.txt"
 grep -q 'risk_admin_degrade_change_total{outcome="success"} 2' "${EVIDENCE_DIR}/last_metrics_degrade.txt"
 
+for i in 1 2 3 4 5; do
+  HLL_ING_OUT="${EVIDENCE_DIR}/last_ingest_hll_${i}.json"
+  curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/events/ingest" \
+    -H 'Content-Type: application/json' \
+    -d "{\"eventId\":\"verify-hll-${i}\",\"tenantId\":\"t_hll\",\"subjectId\":\"u_hll_${i}\",\"eventType\":\"auth.login\",\"distinctGroup\":\"203.0.113.0/24\",\"distinctMember\":\"u_hll_${i}\"}" \
+    > "$HLL_ING_OUT"
+done
+run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_ingest_hll_5.json" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["distinctFeatureKey"] == "login_fail_accounts_ip24" and d["distinctCount"] == 5, f"unexpected HLL ingest: {d}"
+PY
+
+HLL_EVAL_OUT="${EVIDENCE_DIR}/last_evaluate_hll_r01.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-hll-r01","subjectType":"user","subjectId":"u_hll_1","tenantId":"t_hll","action":"auth.login","eventType":"auth.login","sid":"sid-hll-r01-0","payload":{"result":"fail","ip24":"203.0.113.0/24"},"features":{"did_account_cnt_7d":1,"asn_type":"idc"}}' \
+  > "$HLL_EVAL_OUT"
+run_gate "live_http_surface" python3 - "$HLL_EVAL_OUT" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+for forbidden in ("tenantTier", "R-01", "score", "hits", "featureSnapshot"):
+    assert forbidden not in raw, f"wire leaked {forbidden}: {raw}"
+d = json.loads(raw)
+assert d["effect"] == "REJECT" and d["reasonCategory"] == "CREDENTIAL_RISK", f"expected R-01 REJECT/CREDENTIAL_RISK via HLL, got {d}"
+PY
+
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
