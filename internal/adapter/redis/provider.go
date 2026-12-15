@@ -15,11 +15,13 @@ import (
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
 type Config struct {
 	Runner        ScriptRunner
 	Degrade       *degrade.StateMachine
+	SSFSignals    ssf.SignalStore
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -39,6 +41,7 @@ type healthSample struct {
 type FeatureProvider struct {
 	runner        ScriptRunner
 	degrade       *degrade.StateMachine
+	ssfSignals    ssf.SignalStore
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -77,6 +80,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 	return &FeatureProvider{
 		runner:        cfg.Runner,
 		degrade:       cfg.Degrade,
+		ssfSignals:    cfg.SSFSignals,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -84,6 +88,13 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		samples:       make([]healthSample, healthWindow),
 		fetchLatency:  metrics.NewHistogram(metrics.DefaultLatencyBuckets),
 	}
+}
+
+func (p *FeatureProvider) SetSSFSignalStore(store ssf.SignalStore) {
+	if p == nil {
+		return
+	}
+	p.ssfSignals = store
 }
 
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
@@ -142,6 +153,10 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		hllKeys := feature.HLLBucketKeys(req.TenantID, hllGroup, hllSpec.FeatureKey, hllSpec, now.Unix())
 		hllVal, err = p.runner.EvalInt(fetchCtx, feature.RedisHLLWindowCountLua, hllKeys)
 	}
+	var ssfLevel ssf.SignalLevel
+	if err == nil && p.ssfSignals != nil && req.SubjectID != "" {
+		ssfLevel, err = p.ssfSignals.GetSignal(fetchCtx, req.TenantID, req.SubjectID, now.Unix())
+	}
 	elapsed := p.nowFunc().Sub(start)
 	if elapsed < 0 {
 		elapsed = 0
@@ -161,6 +176,13 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	}
 	if hasHLLSpec && hllGroup != "" {
 		fetched[hllSpec.FeatureKey] = hllVal
+	}
+	switch ssfLevel {
+	case ssf.SignalCAEPChallenge:
+		fetched["ssf_session_revoked"] = true
+	case ssf.SignalRISCCompromised:
+		fetched["ssf_session_revoked"] = true
+		fetched["ssf_account_compromised"] = true
 	}
 	if p.cacheTTL > 0 {
 		p.cacheMu.Lock()
