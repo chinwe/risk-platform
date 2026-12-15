@@ -1074,10 +1074,10 @@ func TestE2E_PostLoginDefenseAndFallbackSemantics(t *testing.T) {
 	srv := startRiskService(t)
 
 	cases := []struct {
-		name               string
-		req                map[string]any
-		wantEffect         string
-		wantObligation     string
+		name           string
+		req            map[string]any
+		wantEffect     string
+		wantObligation string
 	}{
 		{
 			name: "R-05_session_refresh",
@@ -1590,4 +1590,107 @@ func TestE2E_EventIngestClosedLoopAndRedis(t *testing.T) {
 			t.Fatalf("expected immediate CHALLENGE/DEVICE_RISK after L1 cache invalidation, got %+v", after)
 		}
 	})
+}
+
+func TestE2E_VSaaSDeviceNVRRiskClosedLoop(t *testing.T) {
+	srv := startRiskService(t)
+
+	code, raw, ingCred := postIngest(t, srv.base, map[string]any{
+		"eventId":   "ev_dev_cred_1",
+		"tenantId":  "t_vsaas_e2e",
+		"subjectId": "nvr_sn_e2e_1",
+		"eventType": "device.credential_auth",
+		"delta":     15,
+	})
+	if code != http.StatusOK || ingCred.CurrentCount != 15 || ingCred.FeatureKey != "dev_cred_fail_sn" || ingCred.WindowSec != 600 {
+		t.Fatalf("unexpected device.credential_auth ingest: code=%d res=%+v raw=%s", code, ingCred, string(raw))
+	}
+
+	credReq := func(reqID, tier string) (int, []byte, evaluateResp) {
+		return postEvaluate(t, srv.base, map[string]any{
+			"requestId":   reqID,
+			"subjectType": "device",
+			"subjectId":   "nvr_sn_e2e_1",
+			"tenantId":    "t_vsaas_e2e",
+			"tenantTier":  tier,
+			"action":      "device.credential_auth",
+			"eventType":   "device.credential_auth",
+			"sid":         "sid-vsaas-cred-" + tier,
+			"payload":     map[string]any{"result": "fail"},
+			"features": map[string]any{
+				"dev_cred_fail_distinct_sn_ip": 8,
+				"asn_type":                     "broadband",
+			},
+		})
+	}
+
+	cStatus, cRaw, cResp := credReq("req-vsaas-r09-consumer", "consumer")
+	if cStatus != http.StatusOK || cResp.Effect != "REJECT" || cResp.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected consumer REJECT/DEVICE_RISK via R-09, got status=%d resp=%+v raw=%s", cStatus, cResp, string(cRaw))
+	}
+
+	pStatus, pRaw, pResp := credReq("req-vsaas-r09-pro", "pro_installer")
+	if pStatus != http.StatusOK || pResp.Effect != "PASS" {
+		t.Fatalf("expected pro_installer PASS via R-09-PRO, got status=%d resp=%+v raw=%s", pStatus, pResp, string(pRaw))
+	}
+	for _, forbidden := range []string{"R-09-PRO", "tenantTier"} {
+		if strings.Contains(string(pRaw), forbidden) {
+			t.Fatalf("response leaked %q: %s", forbidden, string(pRaw))
+		}
+	}
+
+	code, raw, ingProv := postIngest(t, srv.base, map[string]any{
+		"eventId":   "ev_dev_prov_1",
+		"tenantId":  "t_vsaas_e2e",
+		"subjectId": "u_nvr_prov_1",
+		"eventType": "device.provision",
+		"delta":     20,
+	})
+	if code != http.StatusOK || ingProv.CurrentCount != 20 || ingProv.FeatureKey != "dev_bind_attempt_cnt_uid" || ingProv.WindowSec != 600 {
+		t.Fatalf("unexpected device.provision ingest: code=%d res=%+v raw=%s", code, ingProv, string(raw))
+	}
+
+	provReq := func(reqID, tier string, features map[string]any) (int, []byte, evaluateResp) {
+		return postEvaluate(t, srv.base, map[string]any{
+			"requestId":   reqID,
+			"subjectType": "user",
+			"subjectId":   "u_nvr_prov_1",
+			"tenantId":    "t_vsaas_e2e",
+			"tenantTier":  tier,
+			"action":      "device.provision",
+			"eventType":   "device.provision",
+			"sid":         "sid-vsaas-prov-" + reqID,
+			"payload":     map[string]any{},
+			"features":    features,
+		})
+	}
+
+	pcStatus, pcRaw, pcResp := provReq("req-vsaas-r10-consumer", "consumer", map[string]any{
+		"dev_rebind_owner_changed": false,
+	})
+	if pcStatus != http.StatusOK || pcResp.Effect != "CHALLENGE" || pcResp.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected consumer CHALLENGE/DEVICE_RISK via R-10, got status=%d resp=%+v raw=%s", pcStatus, pcResp, string(pcRaw))
+	}
+	if pcResp.Challenge == nil || pcResp.Challenge.Method != "webauthn" || len(pcResp.Challenge.Alternatives) == 0 {
+		t.Fatalf("expected webauthn challenge with alternatives, got %+v", pcResp.Challenge)
+	}
+
+	ppStatus, ppRaw, ppResp := provReq("req-vsaas-r10-pro", "pro_installer", map[string]any{
+		"dev_rebind_owner_changed": false,
+	})
+	if ppStatus != http.StatusOK || ppResp.Effect != "PASS" {
+		t.Fatalf("expected pro_installer PASS via R-10-PRO, got status=%d resp=%+v raw=%s", ppStatus, ppResp, string(ppRaw))
+	}
+	for _, forbidden := range []string{"R-10-PRO", "tenantTier"} {
+		if strings.Contains(string(ppRaw), forbidden) {
+			t.Fatalf("response leaked %q: %s", forbidden, string(ppRaw))
+		}
+	}
+
+	fbStatus, fbRaw, fbResp := provReq("req-vsaas-r10-fallback", "consumer", map[string]any{
+		"dev_mtls_cert_valid": true,
+	})
+	if fbStatus != http.StatusOK || fbResp.Effect != "CHALLENGE" || !containsString(fbResp.Obligations, "feature_fallback_challenge") {
+		t.Fatalf("expected CHALLENGE with feature_fallback_challenge when dev_rebind_owner_changed omitted, got status=%d resp=%+v raw=%s", fbStatus, fbResp, string(fbRaw))
+	}
 }

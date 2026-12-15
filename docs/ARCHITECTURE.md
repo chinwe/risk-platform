@@ -131,7 +131,7 @@ sequenceDiagram
 | `READ` | 包含 `:play`, `:view`, `:list`, `:query`, `:get`, `:read` | 正常评估 | `PASS`（只读放行 + `full_audit`） | `PASS`（只读放行 + `full_audit`） |
 | `WRITE` | 默认兜底（含空字符串或未匹配写动作） | 正常评估 | `REJECT`（Fail-Closed + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
 | `SENSITIVE` | `auth.recovery`, `auth.mfa.reset`, `oauth.device_code`, `oauth.consent`, `agent.tool_call`，或含 `export`/`batch`/`download`/`cross_tenant`/`share:create`/`bulk`/`dump` | 正常评估 | `REJECT`（Fail-Closed + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
-| `DEVICE_ACCESS` | 前缀 `device:provision`, `device:register`, `device:credential` | 正常评估 | `PASS`（设备接入放行 + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
+| `DEVICE_ACCESS` | 前缀 `device:provision`, `device:register`, `device:credential`, `device.provision`, `device.register`, `device.credential` | 正常评估 | `PASS`（设备接入放行 + `full_audit`） | `REJECT`（Fail-Closed + `full_audit`） |
 
 ### 迟滞降级状态机 (`degrade.StateMachine`)
 
@@ -161,10 +161,10 @@ sequenceDiagram
 
 ### 特征目录与缺失回退优先级
 
-特征字典（`internal/catalog/catalog.go`）统一登记 41 个 `ACTIVE` 特征、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
+特征字典（`internal/catalog/catalog.go`）统一登记 44 个 `ACTIVE` 特征（含 `dev_bind_attempt_cnt_uid`、`dev_rebind_owner_changed`、`dev_mtls_cert_valid` 等 VSaaS IoT/NVR 设备侧特征）、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
 
-1. **特征级默认值注入（`FallbackDefault`）**：若特征配置为 `default_value`（如 `dbsc_bound=false`、`dpop_bound=false`、`oauth_app_verified=false`）**且**规则未显式声明 `on_missing: challenge`，则向求值上下文注入 `FallbackValue` 继续执行表达式。
-2. **挑战降级（`FallbackChallenge`）**：若规则声明 `on_missing: challenge` **或**特征配置为 `challenge`（如 `login_fail_accounts_ip24`、`geo_velocity_kmh`、`daily_export_minutes`），则跳过该规则并记入 `outcome="fallback"`；若规则非 `shadow`，将本次决策提升至至少 `CHALLENGE` 并附加 `feature_fallback_challenge` obligation（无显式 challenge 动作时自动补齐 `{type: "mfa", method: "default"}`）。
+1. **特征级默认值注入（`FallbackDefault`）**：若特征配置为 `default_value`（如 `dbsc_bound=false`、`dpop_bound=false`、`oauth_app_verified=false`、`dev_mtls_cert_valid=false`）**且**规则未显式声明 `on_missing: challenge`，则向求值上下文注入 `FallbackValue` 继续执行表达式。
+2. **挑战降级（`FallbackChallenge`）**：若规则声明 `on_missing: challenge` **或**特征配置为 `challenge`（如 `login_fail_accounts_ip24`、`geo_velocity_kmh`、`daily_export_minutes`、`dev_rebind_owner_changed`），则跳过该规则并记入 `outcome="fallback"`；若规则非 `shadow`，将本次决策提升至至少 `CHALLENGE` 并附加 `feature_fallback_challenge` obligation（无显式 challenge 动作时自动补齐 `{type: "mfa", method: "default"}`）。
 3. **默认放行跳过（`FallbackPass`）**：其余特征缺失按 `feature_missing_pass` 跳过并记入 `outcome="skip"`。
 
 ### 内置规则清单（`configs/rules/*.yaml`）
@@ -180,6 +180,10 @@ sequenceDiagram
 | `R-06` | `OAUTH_DEVICE_CODE_PHISHING` | `oauth.consent` | `active` | 92 | `REJECT` | `AT1-5.2` | OAuth Device Code 授权流 + 未认证应用 + 高危权限范围 |
 | `R-07` | `RECOVERY_AAL_DOWNGRADE` | `auth.recovery` | `active` | 96 | `REJECT` | `AT1-5.3` | `AAL2`/`AAL3` 高保障账号在找回恢复流程中发生保障等级降级 |
 | `R-08` | `AGENT_UNBOUND_SENSITIVE_CALL` | `agent.tool_call` | `active` | 85 | `CHALLENGE` | `AT1-5.4` | Agentic AI 调用敏感工具时未绑定 DPoP 或 1 分钟调用次数 >=20，触发 `step_up_approval` |
+| `R-09` | `DEVICE_CREDENTIAL_STUFFING` | `device.credential_auth` (`payload.result == 'fail'`) | `active` | 95 | `REJECT` | `AT2-1.1`, `AT2-1.2` | 全局基线：单 SN 凭证失败 >=10 且（同 IP 不同 SN >=5 或 IDC/代理 ASN），`short_circuit: true` + `block_ip` |
+| `R-09-PRO` | `DEVICE_CREDENTIAL_STUFFING_PRO_INSTALLER` | `device.credential_auth` (`payload.result == 'fail'`) | `active` | 95 | `CHALLENGE` | `AT2-1.1`, `AT2-1.2` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-09`：阈值放宽至 >=30 失败且（>=20 不同 SN 或 IDC/代理），触发 `webauthn` (`[totp, sms]`) |
+| `R-10` | `NVR_DEVICE_PROVISION_HIJACK` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | 全局基线：无有效 mTLS 硬件证书时的跨主重绑或 10m 绑定尝试 >=15，触发 `webauthn` (`[totp, sms]`) |
+| `R-10-PRO` | `NVR_DEVICE_PROVISION_PRO_INSTALLER` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-10`：批量装维阈值放宽至 >=80，同时保留无 mTLS 跨主重绑挑战 |
 
 ### 编译期门禁错误码全表（`internal/engine/compiler.go`）
 
@@ -262,6 +266,8 @@ sequenceDiagram
   - `sms.send` / `auth.sms_send` -> `sms_send_cnt_phone`（`bucket=10s, window=3600s`）
   - `video.play` -> `ticket_issue_cnt_uid`（`bucket=10s, window=3600s`）
   - `agent.tool_call` -> `agent_tool_call_cnt_1m`（`bucket=10s, window=60s`）
+  - `device.credential_auth` -> `dev_cred_fail_sn`（`bucket=10s, window=600s`）
+  - `device.provision` -> `dev_bind_attempt_cnt_uid`（`bucket=10s, window=600s`）
   - 其他事件默认 -> `deny_cnt_uid`（`bucket=10s, window=300s`）
 - **L1 缓存与健康反馈**：单源超时默认 `15ms`，本地 L1 缓存默认 `CacheTTL = 2s`（按 `tenantId|subjectId|eventType` 缓存）；内部维护 32 样本环形健康窗口（`HealthWindow = 32`），每次远程拉取后实时计算错误率与 P99 延迟并回调 `degrade.StateMachine.OnSignal`。
 
@@ -419,7 +425,7 @@ sequenceDiagram
 
 ### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
 
-`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 10 大端到端场景：
+`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 11 大端到端场景：
 
 | 测试用例 | 验证范围 |
 |---|---|
@@ -433,6 +439,7 @@ sequenceDiagram
 | `TestE2E_PostLoginDefenseAndFallbackSemantics` | 登录后纵深规则 `R-05`~`R-08` 实时评估 + `FallbackDefault`（`dbsc_bound` 缺省注入）与 `FallbackChallenge`（`login_fail_accounts_ip24` 缺失升级挑战） |
 | `TestE2E_AdminPolicyRoutingAndRollback` | 数据面 `/admin/*` 返回 `404` 隔离、控制面无 Token `401`、Bearer 鉴权在线切换 `canary 100%` 即时生效、幂等 `rollback` 瞬时恢复 `primary_only` 与 `risk_admin_routing_change_total` 指标 |
 | `TestE2E_EventIngestClosedLoopAndRedis` | 单机内存模式与有状态 Redis TCP 模式下 `POST /v1/events/ingest` 幂等累加、L1 缓存即时失效、读后写触发 `R-08` 从 `PASS` 翻转为 `CHALLENGE`（`DEVICE_RISK`）及 `/metrics` 计数与直方图断言 |
+| `TestE2E_VSaaSDeviceNVRRiskClosedLoop` | `device.credential_auth` / `device.provision` 实时摄入累加滑动窗口 -> `R-09`/`R-10` 消费端拦截挑战 vs `R-09-PRO`/`R-10-PRO` 安装商覆写放行（零白名单泄漏）及 `dev_mtls_cert_valid` 缺省值 / `dev_rebind_owner_changed` `FallbackChallenge` 闭环 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 
