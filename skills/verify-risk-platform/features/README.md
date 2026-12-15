@@ -20,4 +20,6 @@ User-facing journeys verified against real compiled binaries:
 
 16. SSF asymmetric JWKS, reverse signal loop & async event bus (`ssf-jwks-and-signal-loop.md`): verifies stdlib `RS256`/`ES256` JWKS verification with TTL cache and unknown-`kid` cooldown, RISC `account-compromised` & CAEP `session-revoked` reverse-write into `SignalStore`, immediate `R-11` (`REJECT`) / `R-12` (`CHALLENGE`) flips in `POST /v1/risk/evaluate`, async `RevocationEvent` JSONL fan-out, and `risk_ssf_jwks_fetch_total`/`risk_ssf_eventbus_total` metrics.
 
+17. DBSC hardware session binding & PoP (`dbsc-session-binding.md`): verifies `POST /v1/auth/dbsc/{challenge,register,verify,revoke}` `ES256`/`RS256` PoP verification, RFC 7638 JWK thumbprint, single-use challenge replay blocking, automatic `dbsc_bound` resolution in `POST /v1/risk/evaluate` (`R-05` `REJECT -> PASS -> REJECT`), and `risk_dbsc_ops_total` metrics.
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
@@ -22,6 +23,7 @@ type Config struct {
 	Runner        ScriptRunner
 	Degrade       *degrade.StateMachine
 	SSFSignals    ssf.SignalStore
+	DBSCStore     dbsc.Store
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -42,6 +44,7 @@ type FeatureProvider struct {
 	runner        ScriptRunner
 	degrade       *degrade.StateMachine
 	ssfSignals    ssf.SignalStore
+	dbscStore     dbsc.Store
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -81,6 +84,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		runner:        cfg.Runner,
 		degrade:       cfg.Degrade,
 		ssfSignals:    cfg.SSFSignals,
+		dbscStore:     cfg.DBSCStore,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -97,6 +101,13 @@ func (p *FeatureProvider) SetSSFSignalStore(store ssf.SignalStore) {
 	p.ssfSignals = store
 }
 
+func (p *FeatureProvider) SetDBSCStore(store dbsc.Store) {
+	if p == nil {
+		return
+	}
+	p.dbscStore = store
+}
+
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
 	if p == nil {
 		return
@@ -104,9 +115,10 @@ func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
 	subjPrefix := tenantID + "|" + subjectID + "|" + eventType + "|"
 	tenantPrefix := tenantID + "|"
 	groupSuffix := "|" + eventType + "|" + subjectID
+	groupToken := groupSuffix + "|"
 	p.cacheMu.Lock()
 	for k := range p.cache {
-		if strings.HasPrefix(k, subjPrefix) || (strings.HasPrefix(k, tenantPrefix) && strings.HasSuffix(k, groupSuffix)) {
+		if strings.HasPrefix(k, subjPrefix) || (strings.HasPrefix(k, tenantPrefix) && (strings.Contains(k, groupToken) || strings.HasSuffix(k, groupSuffix))) {
 			delete(p.cache, k)
 		}
 	}
@@ -128,7 +140,8 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	if hasHLLSpec {
 		hllGroup = feature.ResolveHLLGroup(hllSpec, req.Payload)
 	}
-	cacheKey := req.TenantID + "|" + req.SubjectID + "|" + eventType + "|" + hllGroup
+	sessionID := service.ResolveSessionID(req)
+	cacheKey := req.TenantID + "|" + req.SubjectID + "|" + eventType + "|" + hllGroup + "|" + sessionID
 
 	if p.cacheTTL > 0 {
 		p.cacheMu.RLock()
@@ -157,6 +170,15 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	if err == nil && p.ssfSignals != nil && req.SubjectID != "" {
 		ssfLevel, err = p.ssfSignals.GetSignal(fetchCtx, req.TenantID, req.SubjectID, now.Unix())
 	}
+	var dbscBound bool
+	if err == nil && p.dbscStore != nil && sessionID != "" {
+		sess, ok, dbscErr := p.dbscStore.GetSession(fetchCtx, req.TenantID, sessionID, now.Unix())
+		if dbscErr != nil {
+			err = dbscErr
+		} else if ok && (req.SubjectID == "" || sess.SubjectID == "" || sess.SubjectID == req.SubjectID) {
+			dbscBound = true
+		}
+	}
 	elapsed := p.nowFunc().Sub(start)
 	if elapsed < 0 {
 		elapsed = 0
@@ -183,6 +205,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	case ssf.SignalRISCCompromised:
 		fetched["ssf_session_revoked"] = true
 		fetched["ssf_account_compromised"] = true
+	}
+	if dbscBound {
+		fetched["dbsc_bound"] = true
 	}
 	if p.cacheTTL > 0 {
 		p.cacheMu.Lock()

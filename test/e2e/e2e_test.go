@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -2282,5 +2283,190 @@ func TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop(t *testing.T) {
 	}
 	if !sawCAEP || !sawRISC {
 		t.Fatalf("expected both CAEP and RISC RevocationEvent records in %s (sawCAEP=%v sawRISC=%v):\n%s", busJSONL, sawCAEP, sawRISC, string(rawBus))
+	}
+}
+
+
+func TestE2E_DBSCBindingAndSessionReplayClosedLoop(t *testing.T) {
+	srv := startRiskService(t)
+	defer srv.terminateAndWait(t)
+
+	evalRefresh := func(reqID string) evaluateResp {
+		body := fmt.Sprintf(`{"requestId":%q,"subjectId":"u_dbsc_1","tenantId":"t_A","action":"session.refresh","eventType":"session.refresh","sid":"sess_dbsc_1","features":{"session_ip_asn_changed":true,"session_ja4_changed":true}}`, reqID)
+		resp, err := http.Post(srv.base+"/v1/risk/evaluate", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("evaluate %s: %v", reqID, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("evaluate %s status %d: %s", reqID, resp.StatusCode, string(raw))
+		}
+		var out evaluateResp
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode evaluate %s: %v", reqID, err)
+		}
+		return out
+	}
+
+	postJSON := func(path string, payload any) (int, []byte) {
+		b, _ := json.Marshal(payload)
+		resp, err := http.Post(srv.base+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("post %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// Unbound session triggers R-05 (REJECT).
+	initial := evalRefresh("req-dbsc-1")
+	if initial.Effect != "REJECT" || initial.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT (CREDENTIAL_RISK) before DBSC binding, got %+v", initial)
+	}
+
+	// Issue challenge.
+	code, rawChal := postJSON("/v1/auth/dbsc/challenge", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"subjectId": "u_dbsc_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("challenge expected 200, got %d: %s", code, string(rawChal))
+	}
+	var chalResp struct {
+		Nonce     string `json:"nonce"`
+		ExpiresAt int64  `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(rawChal, &chalResp); err != nil || chalResp.Nonce == "" {
+		t.Fatalf("invalid challenge response: %s (%v)", string(rawChal), err)
+	}
+
+	// Register ES256 key proof.
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ec key: %v", err)
+	}
+	ecJWK, err := dbsc.JWKFromPublicKey("e2e-dbsc-1", &ecPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("jwk from public key: %v", err)
+	}
+	regProof, err := dbsc.SignProofES256(&ecJWK, ecPriv, chalResp.Nonce, "https://risk.local", time.Now().Unix())
+	if err != nil {
+		t.Fatalf("SignProofES256 register: %v", err)
+	}
+	code, rawReg := postJSON("/v1/auth/dbsc/register", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"subjectId": "u_dbsc_1",
+		"proof":     regProof,
+		"aud":       "https://risk.local",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("register expected 200, got %d: %s", code, string(rawReg))
+	}
+	var regResp struct {
+		Bound bool   `json:"bound"`
+		JKT   string `json:"jkt"`
+	}
+	if err := json.Unmarshal(rawReg, &regResp); err != nil || !regResp.Bound || regResp.JKT == "" {
+		t.Fatalf("unexpected register response: %s (%v)", string(rawReg), err)
+	}
+
+	// Replay of register with consumed nonce must return 401.
+	code, rawReplay := postJSON("/v1/auth/dbsc/register", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"subjectId": "u_dbsc_1",
+		"proof":     regProof,
+		"aud":       "https://risk.local",
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on register replay, got %d: %s", code, string(rawReplay))
+	}
+
+	// Re-evaluate session.refresh -> PASS because dbsc_bound resolves to true.
+	afterBind := evalRefresh("req-dbsc-2")
+	if afterBind.Effect != "PASS" {
+		t.Fatalf("expected PASS after DBSC binding, got %+v", afterBind)
+	}
+
+	// Verify PoP with fresh challenge and wrong-key rejection.
+	code, rawChal2 := postJSON("/v1/auth/dbsc/challenge", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"subjectId": "u_dbsc_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("challenge 2 expected 200, got %d: %s", code, string(rawChal2))
+	}
+	var chal2 struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.Unmarshal(rawChal2, &chal2)
+	verifyProof, err := dbsc.SignProofES256(nil, ecPriv, chal2.Nonce, "https://risk.local", time.Now().Unix())
+	if err != nil {
+		t.Fatalf("SignProofES256 verify: %v", err)
+	}
+	code, rawVer := postJSON("/v1/auth/dbsc/verify", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"proof":     verifyProof,
+		"aud":       "https://risk.local",
+	})
+	if code != http.StatusOK || !strings.Contains(string(rawVer), `"verified":true`) {
+		t.Fatalf("verify expected 200 verified:true, got %d: %s", code, string(rawVer))
+	}
+
+	// Wrong key verify must return 401.
+	code, rawChal3 := postJSON("/v1/auth/dbsc/challenge", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("challenge 3 expected 200, got %d", code)
+	}
+	var chal3 struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.Unmarshal(rawChal3, &chal3)
+	otherPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	wrongProof, _ := dbsc.SignProofES256(nil, otherPriv, chal3.Nonce, "https://risk.local", time.Now().Unix())
+	code, rawWrong := postJSON("/v1/auth/dbsc/verify", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"proof":     wrongProof,
+		"aud":       "https://risk.local",
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong key proof, got %d: %s", code, string(rawWrong))
+	}
+
+	// Revoke session and verify R-05 flips back to REJECT.
+	code, rawRev := postJSON("/v1/auth/dbsc/revoke", map[string]string{
+		"tenantId":  "t_A",
+		"sessionId": "sess_dbsc_1",
+		"subjectId": "u_dbsc_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("revoke expected 200, got %d: %s", code, string(rawRev))
+	}
+	afterRevoke := evalRefresh("req-dbsc-3")
+	if afterRevoke.Effect != "REJECT" || afterRevoke.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT (CREDENTIAL_RISK) after DBSC revoke, got %+v", afterRevoke)
+	}
+
+	metrics := getMetrics(t, srv.base)
+	for _, want := range []string{
+		`risk_dbsc_ops_total{op="challenge"}`,
+		`risk_dbsc_ops_total{op="register"} 1`,
+		`risk_dbsc_ops_total{op="verify"} 1`,
+		`risk_dbsc_ops_total{op="revoke"} 1`,
+		`risk_dbsc_ops_total{op="replay_blocked"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
+		}
 	}
 }

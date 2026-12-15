@@ -14,6 +14,7 @@ import (
 
 type ScriptRunner interface {
 	EvalInt(ctx context.Context, script string, keys []string, args ...any) (int64, error)
+	EvalString(ctx context.Context, script string, keys []string, args ...any) (string, error)
 	Ping(ctx context.Context) error
 }
 
@@ -40,13 +41,7 @@ func (c *RESPClient) Ping(ctx context.Context) error {
 }
 
 func (c *RESPClient) EvalInt(ctx context.Context, script string, keys []string, args ...any) (int64, error) {
-	cmd := make([]string, 0, 3+len(keys)+len(args))
-	cmd = append(cmd, "EVAL", script, strconv.Itoa(len(keys)))
-	cmd = append(cmd, keys...)
-	for _, a := range args {
-		cmd = append(cmd, fmt.Sprint(a))
-	}
-	reply, err := c.do(ctx, cmd...)
+	reply, err := c.evalRaw(ctx, script, keys, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -62,6 +57,33 @@ func (c *RESPClient) EvalInt(ctx context.Context, script string, keys []string, 
 	default:
 		return 0, fmt.Errorf("redis eval unexpected reply type %T", reply)
 	}
+}
+
+func (c *RESPClient) EvalString(ctx context.Context, script string, keys []string, args ...any) (string, error) {
+	reply, err := c.evalRaw(ctx, script, keys, args...)
+	if err != nil {
+		return "", err
+	}
+	switch v := reply.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	default:
+		return "", fmt.Errorf("redis eval unexpected string reply type %T", reply)
+	}
+}
+
+func (c *RESPClient) evalRaw(ctx context.Context, script string, keys []string, args ...any) (any, error) {
+	cmd := make([]string, 0, 3+len(keys)+len(args))
+	cmd = append(cmd, "EVAL", script, strconv.Itoa(len(keys)))
+	cmd = append(cmd, keys...)
+	for _, a := range args {
+		cmd = append(cmd, fmt.Sprint(a))
+	}
+	return c.do(ctx, cmd...)
 }
 
 func (c *RESPClient) do(ctx context.Context, args ...string) (any, error) {

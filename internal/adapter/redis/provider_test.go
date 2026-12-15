@@ -30,6 +30,7 @@ type mockRESPServer struct {
 	mu       sync.Mutex
 	lastKey  string
 	lastArgs []string
+	evalRESP func(script string, keys, args []string) string
 	wg       sync.WaitGroup
 }
 
@@ -111,8 +112,19 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 					s.lastKey = args[3]
 					s.lastArgs = append([]string(nil), args[4:]...)
 				}
+				evalFn := s.evalRESP
 				s.mu.Unlock()
-				_, _ = fmt.Fprintf(w, ":%d\r\n", s.evalVal.Load())
+				if evalFn != nil && len(args) >= 3 {
+					numKeys, _ := strconv.Atoi(args[2])
+					var keys, evalArgs []string
+					if 3+numKeys <= len(args) {
+						keys = args[3 : 3+numKeys]
+						evalArgs = args[3+numKeys:]
+					}
+					_, _ = w.WriteString(evalFn(args[1], keys, evalArgs))
+				} else {
+					_, _ = fmt.Fprintf(w, ":%d\r\n", s.evalVal.Load())
+				}
 			}
 		default:
 			_, _ = fmt.Fprintf(w, "-ERR unknown command %s\r\n", cmd)
@@ -263,6 +275,8 @@ type scriptedRunner struct {
 }
 
 func (r *scriptedRunner) Ping(_ context.Context) error { return nil }
+
+func (r *scriptedRunner) EvalString(_ context.Context, _ string, _ []string, _ ...any) (string, error) { return "", nil }
 
 func (r *scriptedRunner) EvalInt(_ context.Context, _ string, _ []string, _ ...any) (int64, error) {
 	r.mu.Lock()
@@ -441,6 +455,8 @@ type recordedEval struct {
 }
 
 func (r *recordingRunner) Ping(_ context.Context) error { return nil }
+
+func (r *recordingRunner) EvalString(_ context.Context, _ string, _ []string, _ ...any) (string, error) { return "", nil }
 
 func (r *recordingRunner) EvalInt(_ context.Context, script string, keys []string, args ...any) (int64, error) {
 	r.mu.Lock()
