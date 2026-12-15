@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 9 {
-		t.Fatalf("expected 9 rules, got %d", len(specs))
+	if len(specs) != 13 {
+		t.Fatalf("expected 13 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
-		t.Fatalf("CompileAll failed on valid R-01..R-08: %v", err)
+		t.Fatalf("CompileAll failed on valid R-01..R-10: %v", err)
 	}
-	if len(rs.Rules) != 9 {
-		t.Fatalf("expected 9 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 13 {
+		t.Fatalf("expected 13 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
@@ -523,5 +523,202 @@ func TestRuleEngineEvaluateAndReplayConsistency(t *testing.T) {
 	rr := replaySvc.Replay(dec)
 	if !rr.Consistent {
 		t.Fatalf("expected consistent replay, got diffs: %v", rr.Diffs)
+	}
+}
+
+func TestVSaaSDeviceAndNVRRulesR09ToR10(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-15", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	cases := []struct {
+		name           string
+		eventType      string
+		payload        map[string]any
+		tenantTier     model.TenantTier
+		features       map[string]any
+		wantEffect     model.Effect
+		wantCategory   model.ReasonCategory
+		wantRuleID     string
+		wantObligation string
+	}{
+		{
+			name:       "R-09_consumer_reject",
+			eventType:  "device.credential_auth",
+			payload:    map[string]any{"result": "fail"},
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_cred_fail_sn":             15,
+				"dev_cred_fail_distinct_sn_ip": 8,
+				"asn_type":                     "broadband",
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-09",
+		},
+		{
+			name:       "R-09-PRO_pro_installer_pass_at_consumer_threshold",
+			eventType:  "device.credential_auth",
+			payload:    map[string]any{"result": "fail"},
+			tenantTier: model.TierProInstaller,
+			features: map[string]any{
+				"dev_cred_fail_sn":             15,
+				"dev_cred_fail_distinct_sn_ip": 8,
+				"asn_type":                     "broadband",
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-09-PRO_pro_installer_challenge_at_pro_threshold",
+			eventType:  "device.credential_auth",
+			payload:    map[string]any{"result": "fail"},
+			tenantTier: model.TierProInstaller,
+			features: map[string]any{
+				"dev_cred_fail_sn":             40,
+				"dev_cred_fail_distinct_sn_ip": 25,
+				"asn_type":                     "broadband",
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-09-PRO",
+		},
+		{
+			name:       "R-10_rebind_hijack_without_mtls_challenge",
+			eventType:  "device.provision",
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 1,
+				"dev_rebind_owner_changed": true,
+				"dev_mtls_cert_valid":      false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-10",
+		},
+		{
+			name:       "R-10_high_bind_count_without_mtls_challenge",
+			eventType:  "device.provision",
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 20,
+				"dev_rebind_owner_changed": false,
+				"dev_mtls_cert_valid":      false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-10",
+		},
+		{
+			name:       "R-10_valid_mtls_pass",
+			eventType:  "device.provision",
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 20,
+				"dev_rebind_owner_changed": true,
+				"dev_mtls_cert_valid":      true,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-10_missing_rebind_triggers_fallback_challenge",
+			eventType:  "device.provision",
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 2,
+				"dev_mtls_cert_valid":      true,
+			},
+			wantEffect:     model.EffectChallenge,
+			wantObligation: "feature_fallback_challenge",
+		},
+		{
+			name:       "R-10_missing_mtls_defaults_false_challenge",
+			eventType:  "device.provision",
+			tenantTier: model.TierConsumer,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 20,
+				"dev_rebind_owner_changed": false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-10",
+		},
+		{
+			name:       "R-10-PRO_batch_provisioning_25_pass",
+			eventType:  "device.provision",
+			tenantTier: model.TierProInstaller,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 25,
+				"dev_rebind_owner_changed": false,
+				"dev_mtls_cert_valid":      false,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-10-PRO_rebind_without_mtls_still_challenge",
+			eventType:  "device.provision",
+			tenantTier: model.TierProInstaller,
+			features: map[string]any{
+				"dev_bind_attempt_cnt_uid": 1,
+				"dev_rebind_owner_changed": true,
+				"dev_mtls_cert_valid":      false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-10-PRO",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng.Evaluate(EvalInput{
+				EventType:  tc.eventType,
+				Payload:    tc.payload,
+				SID:        "sid_vsaas_" + tc.name,
+				TenantID:   "t_vsaas",
+				TenantTier: tc.tenantTier,
+				SubjectID:  "dev_nvr_1",
+				Features:   tc.features,
+				NowMillis:  1700000000000,
+			})
+			if res.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (hits=%+v, skips=%+v)", tc.wantEffect, res.Effect, res.Hits, res.Skips)
+			}
+			if tc.wantRuleID != "" {
+				if len(res.Hits) != 1 || res.Hits[0].RuleID != tc.wantRuleID {
+					t.Fatalf("expected hit %s, got %+v", tc.wantRuleID, res.Hits)
+				}
+				if res.ReasonCategory != tc.wantCategory {
+					t.Fatalf("expected category %s, got %s", tc.wantCategory, res.ReasonCategory)
+				}
+			} else if len(res.Hits) != 0 {
+				t.Fatalf("expected no hits, got %+v", res.Hits)
+			}
+			if tc.wantObligation != "" {
+				found := false
+				for _, ob := range res.Obligations {
+					if ob == tc.wantObligation {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected obligation %q, got %v", tc.wantObligation, res.Obligations)
+				}
+			}
+		})
 	}
 }
