@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
 )
 
@@ -314,5 +315,123 @@ func TestAdminServerConcurrentAccessRace(t *testing.T) {
 	wg.Wait()
 	if adminSrv.PrometheusMetrics() == "" {
 		t.Fatal("expected non-empty metrics")
+	}
+}
+
+func TestAdminServerDegradeNotConfiguredAndAuth(t *testing.T) {
+	router := newTestRouter(t, false)
+	adminSrv, err := NewAdminServer(router, "degrade-tok", discardLogger())
+	if err != nil {
+		t.Fatalf("NewAdminServer: %v", err)
+	}
+	h := adminSrv.Handler()
+
+	unauthReq := httptest.NewRequest(http.MethodPut, "/admin/v1/degrade", strings.NewReader(`{"state":"D2"}`))
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthorized, got %d", unauthRec.Code)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/admin/v1/degrade", nil)
+	getReq.Header.Set("Authorization", "Bearer degrade-tok")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when coordinator is nil, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/admin/v1/degrade", strings.NewReader(`{"state":"D2"}`))
+	putReq.Header.Set("Authorization", "Bearer degrade-tok")
+	putRec := httptest.NewRecorder()
+	h.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 on PUT when coordinator is nil, got %d", putRec.Code)
+	}
+
+	metrics := adminSrv.PrometheusMetrics()
+	if !strings.Contains(metrics, `risk_admin_degrade_change_total{outcome="unauthorized"} 1`) {
+		t.Fatalf("expected degrade unauthorized=1 in metrics:\n%s", metrics)
+	}
+}
+
+func TestAdminServerDegradeLifecycleAndValidation(t *testing.T) {
+	router := newTestRouter(t, false)
+	adminSrv, err := NewAdminServer(router, "degrade-tok", discardLogger())
+	if err != nil {
+		t.Fatalf("NewAdminServer: %v", err)
+	}
+	coord := degrade.NewCoordinator(degrade.CoordinatorConfig{ReplicaID: "pod-test"})
+	adminSrv.SetDegradeCoordinator(coord)
+	h := adminSrv.Handler()
+
+	doReq := func(method, body string) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "/admin/v1/degrade", r)
+		req.Header.Set("Authorization", "Bearer degrade-tok")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := doReq(http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/v1/degrade expected 200, got %d", rec.Code)
+	}
+	var st degrade.CoordinatorStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode GET degrade status: %v", err)
+	}
+	if st.EffectiveState != degrade.StateNormal || st.ReplicaID != "pod-test" {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+
+	rec = doReq(http.MethodPut, `{"state":"D2","ttlSec":60,"actor":"ops","reason":"drill"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT D2 expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode PUT D2 status: %v", err)
+	}
+	if st.EffectiveState != degrade.StateD2 || st.ManualState != degrade.StateD2 || st.ManualExpiresAt == "" {
+		t.Fatalf("unexpected D2 status: %+v", st)
+	}
+
+	rec = doReq(http.MethodPut, `{"state":"NORMAL","actor":"ops","reason":"recover"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT NORMAL expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cleared degrade.CoordinatorStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &cleared); err != nil {
+		t.Fatalf("decode PUT NORMAL status: %v", err)
+	}
+	if cleared.EffectiveState != degrade.StateNormal || cleared.ManualState != "" || cleared.ManualExpiresAt != "" {
+		t.Fatalf("unexpected NORMAL status: %+v", cleared)
+	}
+
+	for _, badBody := range []string{
+		`{"state":"D9"}`,
+		`{"state":"D1","ttlSec":-1}`,
+		`{"state":"D1","ttlSec":90000}`,
+		`{not-json`,
+	} {
+		rec = doReq(http.MethodPut, badBody)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d: %s", badBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	metrics := adminSrv.PrometheusMetrics()
+	if !strings.Contains(metrics, `risk_admin_degrade_change_total{outcome="success"} 2`) {
+		t.Fatalf("expected degrade success=2 in metrics:\n%s", metrics)
+	}
+	if !strings.Contains(metrics, `risk_admin_degrade_change_total{outcome="rejected"} 4`) {
+		t.Fatalf("expected degrade rejected=4 in metrics:\n%s", metrics)
 	}
 }
