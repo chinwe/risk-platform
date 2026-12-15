@@ -527,6 +527,15 @@ func TestE2E_LiveRedisFeatureFetchAndDegradeTransition(t *testing.T) {
 	if !strings.Contains(metrics, `risk_feature_fetch_total{source="redis",outcome="error"}`) {
 		t.Fatalf("missing redis error metric in:\n%s", metrics)
 	}
+	if !strings.Contains(metrics, `risk_feature_fetch_duration_seconds_bucket{le="+Inf"}`) {
+		t.Fatalf("missing redis fetch duration histogram in:\n%s", metrics)
+	}
+	if !strings.Contains(metrics, `risk_evaluate_duration_seconds_bucket{le="+Inf"}`) {
+		t.Fatalf("missing evaluate duration histogram +Inf bucket in:\n%s", metrics)
+	}
+	if !strings.Contains(metrics, `risk_evaluate_duration_seconds_count`) {
+		t.Fatalf("missing evaluate duration histogram count in:\n%s", metrics)
+	}
 }
 
 func TestE2E_MultiTenantProInstallerLayering(t *testing.T) {
@@ -665,6 +674,8 @@ func TestE2E_PolicyShadowCanaryAndSIGHUPHotReload(t *testing.T) {
 		`risk_shadow_eval_total{outcome="diff"`,
 		`risk_shadow_diff_total{from="REJECT",to="CHALLENGE"`,
 		`risk_rule_eval_total{rule_id="R-01",outcome="hit"} 1`,
+		`risk_evaluate_duration_seconds_bucket{le="+Inf"}`,
+		`risk_evaluate_duration_seconds_count`,
 	} {
 		if !strings.Contains(metrics, want) {
 			t.Fatalf("expected metrics to contain %q, got:\n%s", want, metrics)

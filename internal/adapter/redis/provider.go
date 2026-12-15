@@ -13,6 +13,7 @@ import (
 
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/feature"
+	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/service"
 )
 
@@ -69,6 +70,7 @@ type FeatureProvider struct {
 	sampleHead  int
 	sampleCount int
 
+	fetchLatency  *metrics.Histogram
 	hitCount      atomic.Int64
 	cacheHitCount atomic.Int64
 	errCount      atomic.Int64
@@ -99,6 +101,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		nowFunc:       nowFunc,
 		cache:         make(map[string]cacheEntry),
 		samples:       make([]healthSample, healthWindow),
+		fetchLatency:  metrics.NewHistogram(metrics.DefaultLatencyBuckets),
 	}
 }
 
@@ -134,10 +137,12 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 
 	start := p.nowFunc()
 	val, err := p.runner.EvalInt(fetchCtx, feature.RedisBucketedHashIncrLua, []string{redisKey}, now.Unix(), q.bucketSec, q.windowSec, 0)
-	elapsedMs := p.nowFunc().Sub(start).Milliseconds()
-	if elapsedMs < 0 {
-		elapsedMs = 0
+	elapsed := p.nowFunc().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
 	}
+	p.fetchLatency.Observe(elapsed)
+	elapsedMs := elapsed.Milliseconds()
 
 	p.recordHealth(err != nil, elapsedMs, p.nowFunc().UnixMilli())
 	if err != nil {
@@ -194,6 +199,7 @@ func (p *FeatureProvider) PrometheusMetrics() string {
 	fmt.Fprintf(&b, "risk_feature_fetch_total{source=\"redis\",outcome=\"hit\"} %d\n", p.hitCount.Load())
 	fmt.Fprintf(&b, "risk_feature_fetch_total{source=\"redis\",outcome=\"cache_hit\"} %d\n", p.cacheHitCount.Load())
 	fmt.Fprintf(&b, "risk_feature_fetch_total{source=\"redis\",outcome=\"error\"} %d\n", p.errCount.Load())
+	b.WriteString(p.fetchLatency.Render("risk_feature_fetch_duration_seconds", "Latency distribution of live Redis feature fetches in seconds"))
 	return b.String()
 }
 
