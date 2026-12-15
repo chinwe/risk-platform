@@ -15,11 +15,13 @@ import (
 )
 
 const (
-	EventSessionRevoked         = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
-	EventCredentialChange       = "https://schemas.openid.net/secevent/caep/event-type/credential-change"
-	EventTokenClaimsChange      = "https://schemas.openid.net/secevent/caep/event-type/token-claims-change"
-	EventAssuranceLevelChange   = "https://schemas.openid.net/secevent/caep/event-type/assurance-level-change"
-	EventDeviceComplianceChange = "https://schemas.openid.net/secevent/caep/event-type/device-compliance-change"
+	EventSessionRevoked            = "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
+	EventCredentialChange          = "https://schemas.openid.net/secevent/caep/event-type/credential-change"
+	EventTokenClaimsChange         = "https://schemas.openid.net/secevent/caep/event-type/token-claims-change"
+	EventAssuranceLevelChange      = "https://schemas.openid.net/secevent/caep/event-type/assurance-level-change"
+	EventDeviceComplianceChange    = "https://schemas.openid.net/secevent/caep/event-type/device-compliance-change"
+	EventAccountCompromised        = "https://schemas.openid.net/secevent/risc/event-type/account-compromised"
+	EventAccountCredChangeRequired = "https://schemas.openid.net/secevent/risc/event-type/account-credential-change-required"
 
 	ErrInvalidRequest       = "invalid_request"
 	ErrAuthenticationFailed = "authentication_failed"
@@ -57,6 +59,15 @@ type SubjectID struct {
 	SessionID string `json:"session_id,omitempty"`
 	TenantID  string `json:"tenant_id,omitempty"`
 	URI       string `json:"uri,omitempty"`
+}
+
+func (s SubjectID) CanonicalSubjectID() string {
+	for _, candidate := range []string{s.ID, s.Sub, s.Email, s.URI} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 type SETClaims struct {
@@ -106,6 +117,7 @@ type HS256Verifier struct {
 type jwsHeader struct {
 	Alg string `json:"alg"`
 	Typ string `json:"typ,omitempty"`
+	Kid string `json:"kid,omitempty"`
 }
 
 func SignHS256(claims SETClaims, secret []byte) (string, error) {
@@ -351,7 +363,7 @@ func (r *Receiver) Ingest(ctx context.Context, rawSET string, nowSec int64) (Ing
 		r.incMetric(firstEventLabel(claims.Events), "rejected")
 		return IngestResult{}, &DeliveryError{
 			Err:         ErrInvalidRequest,
-			Description: "no supported CAEP event types in SET",
+			Description: "no supported SSF event types in SET",
 		}
 	}
 
@@ -443,8 +455,10 @@ func routeEvents(claims SETClaims, nowSec int64) ([]RevocationAction, []string) 
 		payload := claims.Events[ev]
 		var mapped []ActionType
 		switch ev {
-		case EventSessionRevoked, EventCredentialChange:
+		case EventSessionRevoked, EventCredentialChange, EventAccountCompromised:
 			mapped = []ActionType{ActionForceLogout, ActionRevokeTicket}
+		case EventAccountCredChangeRequired:
+			mapped = []ActionType{ActionForceLogout, ActionRequireMFA}
 		case EventTokenClaimsChange:
 			mapped = []ActionType{ActionRevokeTicket}
 		case EventAssuranceLevelChange:
