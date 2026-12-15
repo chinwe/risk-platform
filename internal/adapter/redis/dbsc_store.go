@@ -110,7 +110,7 @@ func (s *DBSCStore) ConsumeChallenge(ctx context.Context, tenantID, sessionID, n
 	if err != nil {
 		return dbsc.Challenge{}, false, err
 	}
-	if strings.TrimSpace(raw) == "" {
+	if trimmed := strings.TrimSpace(raw); trimmed == "" || trimmed[0] != '{' {
 		return dbsc.Challenge{}, false, nil
 	}
 	var ch dbsc.Challenge
@@ -158,7 +158,7 @@ func (s *DBSCStore) GetSession(ctx context.Context, tenantID, sessionID string, 
 	if err != nil {
 		return dbsc.BoundSession{}, false, err
 	}
-	if strings.TrimSpace(raw) == "" {
+	if trimmed := strings.TrimSpace(raw); trimmed == "" || trimmed[0] != '{' {
 		return dbsc.BoundSession{}, false, nil
 	}
 	var sess dbsc.BoundSession

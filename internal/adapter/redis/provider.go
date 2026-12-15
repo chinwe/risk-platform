@@ -115,9 +115,10 @@ func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
 	subjPrefix := tenantID + "|" + subjectID + "|" + eventType + "|"
 	tenantPrefix := tenantID + "|"
 	groupSuffix := "|" + eventType + "|" + subjectID
+	groupToken := groupSuffix + "|"
 	p.cacheMu.Lock()
 	for k := range p.cache {
-		if strings.HasPrefix(k, subjPrefix) || (strings.HasPrefix(k, tenantPrefix) && strings.HasSuffix(k, groupSuffix)) {
+		if strings.HasPrefix(k, subjPrefix) || (strings.HasPrefix(k, tenantPrefix) && (strings.Contains(k, groupToken) || strings.HasSuffix(k, groupSuffix))) {
 			delete(p.cache, k)
 		}
 	}
