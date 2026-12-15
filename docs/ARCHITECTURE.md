@@ -260,7 +260,7 @@ sequenceDiagram
 ### Redis 滑动窗口特征适配器（`internal/adapter/redis`）
 
 - **纯标准库 RESP2 客户端（`resp.go`）**：原生实现 RESP2 TCP 协议（支持 `AUTH`、`PING`、`EVAL`），避免引入重型第三方依赖，建连默认超时 `500ms`。
-- **10s 分桶 Hash Lua（`internal/feature/sliding_window.go`）**：执行 `RedisBucketedHashIncrLua` 聚合滑动窗口计数并惰性清理过期桶，避免突发流量下 ZSET 内存膨胀（同包预置 `RedisHLLWindowAddLua` 用于 1 分钟 HLL 基数统计）。
+- **10s 分桶 Hash Lua 与 1m 分桶 HLL Lua（`internal/feature/sliding_window.go`）**：执行 `RedisBucketedHashIncrLua` 聚合滑动窗口计数并惰性清理过期桶，避免突发流量下 ZSET 内存膨胀；使用 `RedisHLLWindowAddLua`（`PFADD` + `EXPIRE` + `PFCOUNT`）与 `RedisHLLWindowCountLua`（只读 `PFCOUNT`）统计 1 分钟分桶 HyperLogLog 去重基数。`HLLBucketKeys` 通过 `{tenantID:group:featureKey}` Redis Cluster Hash Tag 确保同组所有时间桶落入同一槽位。
 - **统一窗口注册表（`internal/feature/window_registry.go`）**：读写路径共享 `feature.LookupWindowSpec` 与 `feature.WindowKey`（`risk:win:{tenant}:{subject}:{featureKey}`）：
   - `auth.login` -> `login_fail_cnt_uid`（`bucket=10s, window=300s`）
   - `sms.send` / `auth.sms_send` -> `sms_send_cnt_phone`（`bucket=10s, window=3600s`）
@@ -277,6 +277,7 @@ sequenceDiagram
 - **读写闭环与双后端支持**：`POST /v1/events/ingest` 通过 `feature.Ingestor` 实时累加 10s 分桶滑动窗口计数，补齐在线评估（`R-02`、`R-08` 等）的实时事件写路径：
   - **Redis 模式（`-redis-addr`）**：`redis.WindowBackend` 执行 `RedisBucketedHashIncrLua`（`incr=delta`），写成功后立即调用 `redis.FeatureProvider.Invalidate(tenantID, subjectID, eventType)` 清除对应 L1 缓存条目，确保紧随其后的 `POST /v1/risk/evaluate` 立即可见最新计数。
   - **单机内存模式（未配置 `-redis-addr`）**：`feature.MemoryWindowStore` 实现与 Lua 完全一致的 10s 分桶与过期淘汰语义，配合 `service.WindowFeatureProvider` 仅在计数 `> 0` 时注入特征（并允许请求显式 `features` 覆盖，保持 `FallbackPolicy` 100% 兼容）。
+  - **HLL 去重基数读写闭环**：`IngestEvent` 支持可选 `distinctGroup`/`distinctMember`，`POST /v1/events/ingest` 根据 `LookupHLLSpec` 写入 `auth.login`（`login_fail_accounts_ip24`）、`sms.send`/`auth.sms_send`（`sms_distinct_phone_ip`）与 `device.credential_auth`（`dev_cred_fail_distinct_sn_ip`）的 1m HLL 桶并按 `distinctGroup` 失效 L1 缓存；`FeatureProvider.Fetch` 在 `payload` 携带 `ip24`/`ip` 时自动查询 HLL 基数，缺失时保持 `FallbackChallenge` 行为不变。
 - **校验与幂等去重**：`ValidateIngestEvent` 强制校验必填字段、拒绝 `tenantId`/`subjectId` 中的 `:` 与空白字符（防止 Redis 键分隔符注入），默认 `delta=1` 并限定 `[1, 1000]`；`Ingestor` 维护有界 TTL 幂等表（默认 `10m` / `10000` 键，超限时优先淘汰过期项再淘汰最旧项），后端写入失败不入幂等表以便安全重试。
 - **有界背压与故障隔离**：通过非阻塞信号量（`-ingest-max-inflight`，默认 `64`）与写超时（默认 `50ms`）控制并发写入，饱和时立即返回 `429 Too Many Requests` 与 `Retry-After: 1`；`redis.WindowBackend` 与读路径 `degrade.StateMachine` 彻底解耦，写路径错误仅返回 `503` 而不会误触发主决策链路降级。
 
@@ -450,6 +451,7 @@ sequenceDiagram
 | `TestE2E_EventIngestClosedLoopAndRedis` | 单机内存模式与有状态 Redis TCP 模式下 `POST /v1/events/ingest` 幂等累加、L1 缓存即时失效、读后写触发 `R-08` 从 `PASS` 翻转为 `CHALLENGE`（`DEVICE_RISK`）及 `/metrics` 计数与直方图断言 |
 | `TestE2E_VSaaSDeviceNVRRiskClosedLoop` | `device.credential_auth` / `device.provision` 实时摄入累加滑动窗口 -> `R-09`/`R-10` 消费端拦截挑战 vs `R-09-PRO`/`R-10-PRO` 安装商覆写放行（零白名单泄漏）及 `dev_mtls_cert_valid` 缺省值 / `dev_rebind_owner_changed` `FallbackChallenge` 闭环 |
 | `TestE2E_DistributedDegradeCoordinatorAndAdmin` | 双副本 `risk-service` 共享有状态 RESP2 `risk:degrade:leases` 租约哈希 -> Replica A `PUT /admin/v1/degrade` 切入 `D2` 后 Replica B 自动同步并对 `oauth.consent` fail-closed（`REJECT` + `degraded: true`），恢复 `NORMAL` 后双副本恢复 `PASS` 与 `risk_degrade_state`/`risk_admin_degrade_change_total` 断言 |
+| `TestE2E_HLLCardinalityIngestAndEvaluate` | 单机内存模式与有状态 RESP2 TCP 模式下 `POST /v1/events/ingest` `distinctGroup`/`distinctMember` 1m HLL 写入与去重 -> `POST /v1/risk/evaluate` 从 `payload.ip24`/`ip` 解析基数，不传合成特征即可触发 `R-01`（`PASS -> REJECT`）与 `R-09`（`PASS -> REJECT`）闭环 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

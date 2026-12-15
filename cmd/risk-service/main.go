@@ -252,8 +252,10 @@ func main() {
 		})
 		fp = redisFP
 		leaseSyncer = redisadapter.NewDegradeLeaseStore(client)
+		winBackend := redisadapter.NewWindowBackend(client)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
-			Backend:     redisadapter.NewWindowBackend(client),
+			Backend:     winBackend,
+			HLL:         winBackend,
 			Invalidator: redisFP,
 			MaxInFlight: maxInFlight,
 		})
@@ -263,6 +265,7 @@ func main() {
 		fp = service.NewWindowFeatureProvider(memWin, nil)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
+			HLL:         memWin,
 			MaxInFlight: maxInFlight,
 		})
 	}

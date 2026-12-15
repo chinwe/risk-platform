@@ -19,23 +19,30 @@ var (
 	ErrIngestUnavailable = errors.New("event ingest backend unavailable")
 )
 
-const maxIngestDelta = 1000
+const (
+	maxIngestDelta         = 1000
+	maxDistinctMemberBytes = 512
+)
 
 type IngestEvent struct {
-	EventID    string `json:"eventId"`
-	TenantID   string `json:"tenantId"`
-	SubjectID  string `json:"subjectId"`
-	EventType  string `json:"eventType"`
-	Delta      int64  `json:"delta,omitempty"`
-	OccurredAt int64  `json:"occurredAt,omitempty"`
+	EventID        string `json:"eventId"`
+	TenantID       string `json:"tenantId"`
+	SubjectID      string `json:"subjectId"`
+	EventType      string `json:"eventType"`
+	Delta          int64  `json:"delta,omitempty"`
+	OccurredAt     int64  `json:"occurredAt,omitempty"`
+	DistinctGroup  string `json:"distinctGroup,omitempty"`
+	DistinctMember string `json:"distinctMember,omitempty"`
 }
 
 type IngestResult struct {
-	EventID      string `json:"eventId"`
-	FeatureKey   string `json:"featureKey"`
-	WindowSec    int    `json:"windowSec"`
-	CurrentCount int64  `json:"currentCount"`
-	Duplicate    bool   `json:"duplicate"`
+	EventID            string `json:"eventId"`
+	FeatureKey         string `json:"featureKey"`
+	WindowSec          int    `json:"windowSec"`
+	CurrentCount       int64  `json:"currentCount"`
+	DistinctFeatureKey string `json:"distinctFeatureKey,omitempty"`
+	DistinctCount      int64  `json:"distinctCount,omitempty"`
+	Duplicate          bool   `json:"duplicate"`
 }
 
 func ValidateIngestEvent(ev IngestEvent) (IngestEvent, error) {
@@ -43,6 +50,8 @@ func ValidateIngestEvent(ev IngestEvent) (IngestEvent, error) {
 	ev.TenantID = strings.TrimSpace(ev.TenantID)
 	ev.SubjectID = strings.TrimSpace(ev.SubjectID)
 	ev.EventType = strings.TrimSpace(ev.EventType)
+	ev.DistinctGroup = strings.TrimSpace(ev.DistinctGroup)
+	ev.DistinctMember = strings.TrimSpace(ev.DistinctMember)
 
 	if ev.EventID == "" {
 		return IngestEvent{}, fmt.Errorf("%w: eventId is required", ErrInvalidEvent)
@@ -61,6 +70,12 @@ func ValidateIngestEvent(ev IngestEvent) (IngestEvent, error) {
 	}
 	if hasUnsafeKeyChar(ev.SubjectID) {
 		return IngestEvent{}, fmt.Errorf("%w: subjectId contains forbidden delimiter or whitespace", ErrInvalidEvent)
+	}
+	if ev.DistinctGroup != "" && hasUnsafeKeyChar(ev.DistinctGroup) {
+		return IngestEvent{}, fmt.Errorf("%w: distinctGroup contains forbidden delimiter or whitespace", ErrInvalidEvent)
+	}
+	if len(ev.DistinctMember) > maxDistinctMemberBytes {
+		return IngestEvent{}, fmt.Errorf("%w: distinctMember exceeds max length %d", ErrInvalidEvent, maxDistinctMemberBytes)
 	}
 	if ev.Delta == 0 {
 		ev.Delta = 1
@@ -87,12 +102,17 @@ type CounterBackend interface {
 	Increment(ctx context.Context, key string, spec WindowSpec, nowSec int64, delta int64) (int64, error)
 }
 
+type HLLBackend interface {
+	AddHLL(ctx context.Context, keys []string, member string, ttlSec int, nowSec int64) (int64, error)
+}
+
 type CacheInvalidator interface {
 	Invalidate(tenantID, subjectID, eventType string)
 }
 
 type IngestorConfig struct {
 	Backend            CounterBackend
+	HLL                HLLBackend
 	Invalidator        CacheInvalidator
 	MaxInFlight        int
 	WriteTimeout       time.Duration
@@ -109,6 +129,7 @@ type idempotencyEntry struct {
 
 type Ingestor struct {
 	backend      CounterBackend
+	hll          HLLBackend
 	invalidator  CacheInvalidator
 	sem          chan struct{}
 	writeTimeout time.Duration
@@ -151,6 +172,7 @@ func NewIngestor(cfg IngestorConfig) *Ingestor {
 	}
 	return &Ingestor{
 		backend:      cfg.Backend,
+		hll:          cfg.HLL,
 		invalidator:  cfg.Invalidator,
 		sem:          make(chan struct{}, maxInFlight),
 		writeTimeout: writeTimeout,
@@ -219,16 +241,42 @@ func (g *Ingestor) Ingest(ctx context.Context, raw IngestEvent) (IngestResult, e
 		return IngestResult{}, fmt.Errorf("%w: %v", ErrIngestUnavailable, err)
 	}
 
+	var distinctFeatureKey string
+	var distinctCount int64
+	var hllGroup string
+	if ev.DistinctMember != "" && g.hll != nil {
+		if hllSpec, ok := LookupHLLSpec(ev.EventType); ok {
+			hllGroup = ev.DistinctGroup
+			if hllGroup == "" {
+				hllGroup = ev.SubjectID
+			}
+			hllKeys := HLLBucketKeys(ev.TenantID, hllGroup, hllSpec.FeatureKey, hllSpec, nowSec)
+			ttlSec := hllSpec.WindowSec + hllSpec.BucketSec*2
+			cnt, hllErr := g.hll.AddHLL(writeCtx, hllKeys, ev.DistinctMember, ttlSec, nowSec)
+			if hllErr != nil {
+				g.errCount.Add(1)
+				return IngestResult{}, fmt.Errorf("%w: %v", ErrIngestUnavailable, hllErr)
+			}
+			distinctFeatureKey = hllSpec.FeatureKey
+			distinctCount = cnt
+		}
+	}
+
 	if g.invalidator != nil {
 		g.invalidator.Invalidate(ev.TenantID, ev.SubjectID, ev.EventType)
+		if hllGroup != "" && hllGroup != ev.SubjectID {
+			g.invalidator.Invalidate(ev.TenantID, hllGroup, ev.EventType)
+		}
 	}
 
 	res := IngestResult{
-		EventID:      ev.EventID,
-		FeatureKey:   spec.FeatureKey,
-		WindowSec:    spec.WindowSec,
-		CurrentCount: count,
-		Duplicate:    false,
+		EventID:            ev.EventID,
+		FeatureKey:         spec.FeatureKey,
+		WindowSec:          spec.WindowSec,
+		CurrentCount:       count,
+		DistinctFeatureKey: distinctFeatureKey,
+		DistinctCount:      distinctCount,
+		Duplicate:          false,
 	}
 	g.recordIdempotent(idempKey, res, g.nowFunc())
 	g.accepted.Add(1)

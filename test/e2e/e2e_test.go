@@ -1471,11 +1471,13 @@ func (s *statefulRESPServer) recordedIncrs() []int64 {
 }
 
 type ingestResp struct {
-	EventID      string `json:"eventId"`
-	FeatureKey   string `json:"featureKey"`
-	WindowSec    int    `json:"windowSec"`
-	CurrentCount int64  `json:"currentCount"`
-	Duplicate    bool   `json:"duplicate"`
+	EventID            string `json:"eventId"`
+	FeatureKey         string `json:"featureKey"`
+	WindowSec          int    `json:"windowSec"`
+	CurrentCount       int64  `json:"currentCount"`
+	DistinctFeatureKey string `json:"distinctFeatureKey"`
+	DistinctCount      int64  `json:"distinctCount"`
+	Duplicate          bool   `json:"duplicate"`
 }
 
 func postIngest(t *testing.T, baseURL string, body map[string]any) (int, []byte, ingestResp) {
@@ -1867,5 +1869,230 @@ func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 		if !strings.Contains(metricsA, want) {
 			t.Fatalf("expected replica A /metrics to contain %q, got:\n%s", want, metricsA)
 		}
+	}
+}
+
+func TestE2E_HLLCardinalityIngestAndEvaluate(t *testing.T) {
+	// 1. Standalone mode: MemoryWindowStore 1m-bucketed HLL closed loop for R-01.
+	svc := startRiskService(t)
+	base := svc.base
+
+	ingestHLL := func(baseURL, eventID, tenantID, subjectID, eventType, group, member string, delta int64) ingestResp {
+		t.Helper()
+		body := map[string]any{
+			"eventId":        eventID,
+			"tenantId":       tenantID,
+			"subjectId":      subjectID,
+			"eventType":      eventType,
+			"distinctGroup":  group,
+			"distinctMember": member,
+		}
+		if delta > 0 {
+			body["delta"] = delta
+		}
+		status, raw, out := postIngest(t, baseURL, body)
+		if status != http.StatusOK {
+			t.Fatalf("POST /v1/events/ingest expected 200, got %d: %s", status, string(raw))
+		}
+		return out
+	}
+
+	// Ingest 5 distinct accounts + 1 duplicate ("u_1") on 203.0.113.0/24.
+	var last ingestResp
+	for i := 1; i <= 5; i++ {
+		uid := fmt.Sprintf("u_%d", i)
+		last = ingestHLL(base, fmt.Sprintf("e2e-hll-r01-%d", i), "t_hll", uid, "auth.login", "203.0.113.0/24", uid, 1)
+	}
+	if last.DistinctFeatureKey != "login_fail_accounts_ip24" || last.DistinctCount != 5 {
+		t.Fatalf("expected login_fail_accounts_ip24=5 after 5 distinct accounts, got %+v", last)
+	}
+	dupRes := ingestHLL(base, "e2e-hll-r01-dup", "t_hll", "u_1", "auth.login", "203.0.113.0/24", "u_1", 1)
+	if dupRes.DistinctCount != 5 {
+		t.Fatalf("expected HLL deduplication to keep distinctCount=5, got %+v", dupRes)
+	}
+
+	// Evaluate auth.login omitting login_fail_accounts_ip24; WindowFeatureProvider resolves ip24 -> R-01 REJECT.
+	status, raw, view := postEvaluate(t, base, map[string]any{
+		"requestId":   "req-hll-r01-reject",
+		"subjectType": "user",
+		"subjectId":   "u_1",
+		"tenantId":    "t_hll",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-hll-r01-0",
+		"payload":     map[string]any{"result": "fail", "ip24": "203.0.113.0/24"},
+		"features":    map[string]any{"did_account_cnt_7d": 1, "asn_type": "idc"},
+	})
+	if status != http.StatusOK || view.Effect != "REJECT" || view.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected R-01 REJECT/CREDENTIAL_RISK from HLL ingest, got status=%d view=%+v raw=%s", status, view, string(raw))
+	}
+
+	// Different /24 with only 2 distinct accounts must PASS.
+	for i := 1; i <= 2; i++ {
+		uid := fmt.Sprintf("u_low_%d", i)
+		ingestHLL(base, fmt.Sprintf("e2e-hll-low-%d", i), "t_hll", uid, "auth.login", "203.0.114.0/24", uid, 1)
+	}
+	status, raw, lowView := postEvaluate(t, base, map[string]any{
+		"requestId":   "req-hll-r01-pass",
+		"subjectType": "user",
+		"subjectId":   "u_low_1",
+		"tenantId":    "t_hll",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-hll-r01-0",
+		"payload":     map[string]any{"result": "fail", "ip24": "203.0.114.0/24"},
+		"features":    map[string]any{"did_account_cnt_7d": 1, "asn_type": "idc"},
+	})
+	if status != http.StatusOK || lowView.Effect != "PASS" {
+		t.Fatalf("expected PASS for /24 with 2 distinct accounts, got status=%d view=%+v raw=%s", status, lowView, string(raw))
+	}
+
+	// 2. Redis TCP mode: stateful mock RESP2 server supporting counter hashes + HLL PFADD/PFCOUNT.
+	redisAddr, stopRedis := startStatefulHLLRESPServer(t)
+	defer stopRedis()
+	redisSvc := startRiskService(t, "-redis-addr="+redisAddr)
+	redisBase := redisSvc.base
+
+	// Initially sn_1 on 198.51.100.9 has 0 failures -> PASS.
+	status, raw, initDev := postEvaluate(t, redisBase, map[string]any{
+		"requestId":   "req-hll-r09-init",
+		"subjectType": "device",
+		"subjectId":   "sn_1",
+		"tenantId":    "t_dev",
+		"action":      "device.credential_auth",
+		"eventType":   "device.credential_auth",
+		"sid":         "sid-hll-r09-2",
+		"payload":     map[string]any{"result": "fail", "ip": "198.51.100.9"},
+		"features":    map[string]any{"asn_type": "broadband"},
+	})
+	if status != http.StatusOK || initDev.Effect != "PASS" {
+		t.Fatalf("expected initial PASS for R-09, got status=%d view=%+v raw=%s", status, initDev, string(raw))
+	}
+
+	// Ingest 5 distinct SNs from ip=198.51.100.9 (sn_1 accumulates delta=12 >= 10).
+	for i := 1; i <= 5; i++ {
+		sn := fmt.Sprintf("sn_%d", i)
+		delta := int64(1)
+		if i == 1 {
+			delta = 12
+		}
+		res := ingestHLL(redisBase, fmt.Sprintf("e2e-hll-r09-%d", i), "t_dev", sn, "device.credential_auth", "198.51.100.9", sn, delta)
+		if res.DistinctFeatureKey != "dev_cred_fail_distinct_sn_ip" || res.DistinctCount != int64(i) {
+			t.Fatalf("expected dev_cred_fail_distinct_sn_ip=%d, got %+v", i, res)
+		}
+	}
+
+	// Re-evaluate sn_1 omitting dev_cred_fail_sn and dev_cred_fail_distinct_sn_ip -> R-09 REJECT (DEVICE_RISK).
+	status, raw, devReject := postEvaluate(t, redisBase, map[string]any{
+		"requestId":   "req-hll-r09-reject",
+		"subjectType": "device",
+		"subjectId":   "sn_1",
+		"tenantId":    "t_dev",
+		"action":      "device.credential_auth",
+		"eventType":   "device.credential_auth",
+		"sid":         "sid-hll-r09-2",
+		"payload":     map[string]any{"result": "fail", "ip": "198.51.100.9"},
+		"features":    map[string]any{"asn_type": "broadband"},
+	})
+	if status != http.StatusOK || devReject.Effect != "REJECT" || devReject.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected R-09 REJECT/DEVICE_RISK via Redis HLL, got status=%d view=%+v raw=%s", status, devReject, string(raw))
+	}
+}
+
+func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock redis: %v", err)
+	}
+
+	var mu sync.Mutex
+	counters := make(map[string]int64)
+	hllSets := make(map[string]map[string]struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				for {
+					args, err := readRESPCommand(r)
+					if err != nil {
+						return
+					}
+					if len(args) == 0 {
+						continue
+					}
+					switch strings.ToUpper(args[0]) {
+					case "PING":
+						_, _ = w.WriteString("+PONG\r\n")
+					case "EVAL":
+						if len(args) < 3 {
+							_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+							break
+						}
+						script := args[1]
+						numKeys, _ := strconv.Atoi(args[2])
+						keys := args[3 : 3+numKeys]
+						scriptArgs := args[3+numKeys:]
+
+						mu.Lock()
+						switch {
+						case strings.Contains(script, "HINCRBY"):
+							key := keys[0]
+							incr, _ := strconv.ParseInt(scriptArgs[3], 10, 64)
+							if incr > 0 {
+								counters[key] += incr
+							}
+							_, _ = fmt.Fprintf(w, ":%d\r\n", counters[key])
+						case strings.Contains(script, "PFADD"):
+							member := scriptArgs[0]
+							if hllSets[keys[0]] == nil {
+								hllSets[keys[0]] = make(map[string]struct{})
+							}
+							hllSets[keys[0]][member] = struct{}{}
+							union := make(map[string]struct{})
+							for _, k := range keys {
+								for m := range hllSets[k] {
+									union[m] = struct{}{}
+								}
+							}
+							_, _ = fmt.Fprintf(w, ":%d\r\n", len(union))
+						case strings.Contains(script, "PFCOUNT"):
+							union := make(map[string]struct{})
+							for _, k := range keys {
+								for m := range hllSets[k] {
+									union[m] = struct{}{}
+								}
+							}
+							_, _ = fmt.Fprintf(w, ":%d\r\n", len(union))
+						default:
+							_, _ = w.WriteString(":0\r\n")
+						}
+						mu.Unlock()
+					default:
+						_, _ = fmt.Fprintf(w, "-ERR unknown command %s\r\n", args[0])
+					}
+					if err := w.Flush(); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		wg.Wait()
 	}
 }

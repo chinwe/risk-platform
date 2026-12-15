@@ -427,3 +427,117 @@ func TestWindowBackendIncrementInvalidateAndDegradeIsolation(t *testing.T) {
 		t.Fatalf("write-path failures must not degrade read StateMachine, got %s", sm.State())
 	}
 }
+
+type recordingRunner struct {
+	mu    sync.Mutex
+	calls []recordedEval
+	vals  []int64
+}
+
+type recordedEval struct {
+	script string
+	keys   []string
+	args   []any
+}
+
+func (r *recordingRunner) Ping(_ context.Context) error { return nil }
+
+func (r *recordingRunner) EvalInt(_ context.Context, script string, keys []string, args ...any) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	idx := len(r.calls)
+	r.calls = append(r.calls, recordedEval{
+		script: script,
+		keys:   append([]string(nil), keys...),
+		args:   append([]any(nil), args...),
+	})
+	if idx < len(r.vals) {
+		return r.vals[idx], nil
+	}
+	return 0, nil
+}
+
+func TestWindowBackendAddHLLAndFeatureProviderHLLFetch(t *testing.T) {
+	runner := &recordingRunner{
+		vals: []int64{3, 2, 5, 1, 0, 2, 9},
+	}
+	backend := NewWindowBackend(runner)
+	spec, ok := feature.LookupHLLSpec("auth.login")
+	if !ok {
+		t.Fatalf("expected HLLSpec for auth.login")
+	}
+	now := time.Unix(1700000000, 0)
+	hllKeys := feature.HLLBucketKeys("t_A", "203.0.113.0/24", spec.FeatureKey, spec, now.Unix())
+	cnt, err := backend.AddHLL(context.Background(), hllKeys, "u_1", 3720, now.Unix())
+	if err != nil || cnt != 3 {
+		t.Fatalf("expected AddHLL cnt=3, got %d err=%v", cnt, err)
+	}
+
+	runner.mu.Lock()
+	addCall := runner.calls[0]
+	runner.mu.Unlock()
+	if addCall.script != feature.RedisHLLWindowAddLua {
+		t.Fatalf("expected RedisHLLWindowAddLua script")
+	}
+	if len(addCall.keys) != 60 || addCall.keys[0] != hllKeys[0] {
+		t.Fatalf("unexpected HLL keys: len=%d first=%q", len(addCall.keys), addCall.keys[0])
+	}
+	if len(addCall.args) != 2 || addCall.args[0] != "u_1" || addCall.args[1] != 3720 {
+		t.Fatalf("unexpected HLL args: %v", addCall.args)
+	}
+
+	fp := NewFeatureProvider(Config{
+		Runner:   runner,
+		CacheTTL: 30 * time.Second,
+		NowFunc:  func() time.Time { return now },
+	})
+
+	req1 := service.DecideRequest{
+		TenantID:  "t_A",
+		SubjectID: "u_1",
+		EventType: "auth.login",
+		Payload:   map[string]any{"ip24": "203.0.113.0/24"},
+	}
+	got1, err := fp.Fetch(context.Background(), req1)
+	if err != nil {
+		t.Fatalf("fetch with ip24 failed: %v", err)
+	}
+	if got1["login_fail_cnt_uid"] != int64(2) || got1["login_fail_accounts_ip24"] != int64(5) {
+		t.Fatalf("unexpected fetched features for req1: %+v", got1)
+	}
+
+	runner.mu.Lock()
+	hllReadCall := runner.calls[2]
+	runner.mu.Unlock()
+	if hllReadCall.script != feature.RedisHLLWindowCountLua {
+		t.Fatalf("expected RedisHLLWindowCountLua script")
+	}
+	if len(hllReadCall.keys) != 60 || hllReadCall.keys[0] != hllKeys[0] {
+		t.Fatalf("unexpected HLL read keys: len=%d first=%q", len(hllReadCall.keys), hllReadCall.keys[0])
+	}
+
+	// Different ip24 subnet must not collide in L1 cache.
+	req2 := service.DecideRequest{
+		TenantID:  "t_A",
+		SubjectID: "u_1",
+		EventType: "auth.login",
+		Payload:   map[string]any{"ip24": "203.0.114.0/24"},
+	}
+	got2, err := fp.Fetch(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("fetch with second ip24 failed: %v", err)
+	}
+	if got2["login_fail_accounts_ip24"] != int64(0) {
+		t.Fatalf("expected separate L1 cache entry for second ip24, got %+v", got2)
+	}
+
+	// Invalidate by distinctGroup clears req1's L1 cache entry.
+	fp.Invalidate("t_A", "203.0.113.0/24", "auth.login")
+	got1Fresh, err := fp.Fetch(context.Background(), req1)
+	if err != nil {
+		t.Fatalf("fetch after group invalidate failed: %v", err)
+	}
+	if got1Fresh["login_fail_cnt_uid"] != int64(2) || got1Fresh["login_fail_accounts_ip24"] != int64(9) {
+		t.Fatalf("expected fresh HLL value 9 after invalidate, got %+v", got1Fresh)
+	}
+}
