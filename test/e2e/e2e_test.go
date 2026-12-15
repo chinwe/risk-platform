@@ -874,10 +874,14 @@ func TestE2E_SSFSignalPushDelivery(t *testing.T) {
 		t.Fatalf("expected duplicate SSF metric, got:\n%s", metrics)
 	}
 
-	tampered := token[:len(token)-1] + "A"
-	if tampered == token {
-		tampered = token[:len(token)-1] + "B"
+	parts := strings.Split(token, ".")
+	sig := parts[2]
+	if sig[0] == 'A' {
+		parts[2] = "Z" + sig[1:]
+	} else {
+		parts[2] = "A" + sig[1:]
 	}
+	tampered := strings.Join(parts, ".")
 	code, body = postSET("application/secevent+jwt", tampered)
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for tampered SET, got %d: %s", code, string(body))
