@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
@@ -23,6 +24,7 @@ type HTTPServer struct {
 	replay         *engine.ReplayService
 	ssf            *ssf.Receiver
 	ingestor       *feature.Ingestor
+	dbsc           *dbsc.Verifier
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -51,6 +53,10 @@ func (s *HTTPServer) SetEventIngestor(ing *feature.Ingestor) {
 	s.ingestor = ing
 }
 
+func (s *HTTPServer) SetDBSCVerifier(v *dbsc.Verifier) {
+	s.dbsc = v
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -66,6 +72,10 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/risk/replay", s.handleReplay)
 	mux.HandleFunc("POST /v1/events/ingest", s.handleEventIngest)
 	mux.HandleFunc("POST /v1/signals/ssf", s.handleSSFSignal)
+	mux.HandleFunc("POST /v1/auth/dbsc/challenge", s.handleDBSCChallenge)
+	mux.HandleFunc("POST /v1/auth/dbsc/register", s.handleDBSCRegister)
+	mux.HandleFunc("POST /v1/auth/dbsc/verify", s.handleDBSCVerify)
+	mux.HandleFunc("POST /v1/auth/dbsc/revoke", s.handleDBSCRevoke)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -182,6 +192,134 @@ func writeSSFError(w http.ResponseWriter, status int, derr ssf.DeliveryError) {
 	_ = json.NewEncoder(w).Encode(derr)
 }
 
+func (s *HTTPServer) handleDBSCChallenge(w http.ResponseWriter, r *http.Request) {
+	if s.dbsc == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID  string `json:"tenantId"`
+		SessionID string `json:"sessionId"`
+		SubjectID string `json:"subjectId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	ch, err := s.dbsc.IssueChallenge(r.Context(), req.TenantID, req.SessionID, req.SubjectID)
+	if err != nil {
+		if errors.Is(err, dbsc.ErrInvalidRequest) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "dbsc_unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"nonce":     ch.Nonce,
+		"expiresAt": ch.ExpiresAt,
+	})
+}
+
+func (s *HTTPServer) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
+	if s.dbsc == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID  string `json:"tenantId"`
+		SessionID string `json:"sessionId"`
+		SubjectID string `json:"subjectId"`
+		Proof     string `json:"proof"`
+		Aud       string `json:"aud"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	sess, err := s.dbsc.RegisterSession(r.Context(), req.TenantID, req.SessionID, req.SubjectID, req.Proof, req.Aud)
+	if err != nil {
+		writeDBSCError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"bound":     true,
+		"sessionId": sess.SessionID,
+		"jkt":       sess.JKT,
+		"expiresAt": sess.ExpiresAt,
+	})
+}
+
+func (s *HTTPServer) handleDBSCVerify(w http.ResponseWriter, r *http.Request) {
+	if s.dbsc == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID  string `json:"tenantId"`
+		SessionID string `json:"sessionId"`
+		Proof     string `json:"proof"`
+		Aud       string `json:"aud"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	sess, err := s.dbsc.VerifyProof(r.Context(), req.TenantID, req.SessionID, req.Proof, req.Aud)
+	if err != nil {
+		writeDBSCError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"verified":  true,
+		"sessionId": sess.SessionID,
+		"subjectId": sess.SubjectID,
+		"jkt":       sess.JKT,
+	})
+}
+
+func (s *HTTPServer) handleDBSCRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.dbsc == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID  string `json:"tenantId"`
+		SessionID string `json:"sessionId"`
+		SubjectID string `json:"subjectId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	if err := s.dbsc.RevokeSession(r.Context(), req.TenantID, req.SessionID, req.SubjectID); err != nil {
+		writeDBSCError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"revoked": true,
+	})
+}
+
+func writeDBSCError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, dbsc.ErrInvalidRequest):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, dbsc.ErrChallengeReplayOrExpired):
+		writeJSONError(w, http.StatusUnauthorized, "challenge_replay_or_expired")
+	case errors.Is(err, dbsc.ErrSessionNotBound):
+		writeJSONError(w, http.StatusUnauthorized, "session_not_bound")
+	case errors.Is(err, dbsc.ErrInvalidProof):
+		writeJSONError(w, http.StatusUnauthorized, "invalid_proof")
+	default:
+		writeJSONError(w, http.StatusServiceUnavailable, "dbsc_unavailable")
+	}
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -208,6 +346,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.ingestor != nil {
 		_, _ = w.Write([]byte(s.ingestor.PrometheusMetrics()))
+	}
+	if s.dbsc != nil {
+		_, _ = w.Write([]byte(s.dbsc.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))

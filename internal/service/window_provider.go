@@ -2,18 +2,21 @@ package service
 
 import (
 	"context"
+	"strings"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
 // WindowFeatureProvider serves sliding-window counters, 1m-bucketed HLL cardinality,
-// and SSF revocation signals from in-memory stores in standalone mode while letting
-// caller-supplied request features override.
+// SSF revocation signals, and DBSC session binding state from in-memory stores in
+// standalone mode while letting caller-supplied request features override.
 type WindowFeatureProvider struct {
 	store      *feature.MemoryWindowStore
 	ssfSignals ssf.SignalStore
+	dbscStore  dbsc.Store
 	nowFunc    func() time.Time
 }
 
@@ -32,6 +35,33 @@ func (p *WindowFeatureProvider) SetSSFSignalStore(store ssf.SignalStore) {
 		return
 	}
 	p.ssfSignals = store
+}
+
+func (p *WindowFeatureProvider) SetDBSCStore(store dbsc.Store) {
+	if p == nil {
+		return
+	}
+	p.dbscStore = store
+}
+
+func ResolveSessionID(req DecideRequest) string {
+	if sid := strings.TrimSpace(req.SID); sid != "" {
+		return sid
+	}
+	if req.Payload == nil {
+		return ""
+	}
+	if raw, ok := req.Payload["sessionId"].(string); ok {
+		if sid := strings.TrimSpace(raw); sid != "" {
+			return sid
+		}
+	}
+	if raw, ok := req.Payload["sid"].(string); ok {
+		if sid := strings.TrimSpace(raw); sid != "" {
+			return sid
+		}
+	}
+	return ""
 }
 
 func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (map[string]any, error) {
@@ -63,6 +93,15 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 				case ssf.SignalRISCCompromised:
 					out["ssf_session_revoked"] = true
 					out["ssf_account_compromised"] = true
+				}
+			}
+		}
+		if p.dbscStore != nil {
+			if sid := ResolveSessionID(req); sid != "" {
+				if sess, ok, err := p.dbscStore.GetSession(ctx, req.TenantID, sid, nowSec); err == nil && ok {
+					if req.SubjectID == "" || sess.SubjectID == "" || sess.SubjectID == req.SubjectID {
+						out["dbsc_bound"] = true
+					}
 				}
 			}
 		}

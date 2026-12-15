@@ -20,6 +20,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/adapter/audit"
 	"github.com/chinwe/risk-platform/internal/adapter/jwks"
 	redisadapter "github.com/chinwe/risk-platform/internal/adapter/redis"
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
@@ -151,6 +152,8 @@ func main() {
 	ssfEventBusJSONL := flag.String("ssf-eventbus-jsonl", "", "JSONL file path for async SSF EventPublisher output (falls back to SSF_EVENTBUS_JSONL)")
 	ssfIssuers := flag.String("ssf-issuers", "", "Comma-separated allowed SSF SET issuers")
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
+	dbscTTL := flag.Duration("dbsc-ttl", 24*time.Hour, "TTL for DBSC bound sessions (falls back to DBSC_TTL)")
+	dbscChallengeTTL := flag.Duration("dbsc-challenge-ttl", 2*time.Minute, "TTL for DBSC single-use challenges (falls back to DBSC_CHALLENGE_TTL)")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
@@ -241,6 +244,38 @@ func main() {
 	}
 	if resolvedSSFSignalTTL <= 0 {
 		logger.Error("ssf-signal-ttl must be positive", "value", resolvedSSFSignalTTL)
+		os.Exit(1)
+	}
+
+	resolvedDBSCTTL := *dbscTTL
+	if !explicitFlags["dbsc-ttl"] {
+		if envVal := resolveFlagOrEnv("", "DBSC_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DBSC_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedDBSCTTL = parsed
+		}
+	}
+	if resolvedDBSCTTL <= 0 {
+		logger.Error("dbsc-ttl must be positive", "value", resolvedDBSCTTL)
+		os.Exit(1)
+	}
+
+	resolvedDBSCChallengeTTL := *dbscChallengeTTL
+	if !explicitFlags["dbsc-challenge-ttl"] {
+		if envVal := resolveFlagOrEnv("", "DBSC_CHALLENGE_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DBSC_CHALLENGE_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedDBSCChallengeTTL = parsed
+		}
+	}
+	if resolvedDBSCChallengeTTL <= 0 {
+		logger.Error("dbsc-challenge-ttl must be positive", "value", resolvedDBSCChallengeTTL)
 		os.Exit(1)
 	}
 
@@ -355,17 +390,22 @@ func main() {
 	var ingestor *feature.Ingestor
 	var ssfSignals ssf.SignalStore
 	var ssfInvalidator ssf.CacheInvalidator
+	var dbscStore dbsc.Store
+	var dbscInvalidator dbsc.CacheInvalidator
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
 		ssfSignals = redisadapter.NewSSFSignalStore(client)
+		dbscStore = redisadapter.NewDBSCStore(client)
 		redisFP = redisadapter.NewFeatureProvider(redisadapter.Config{
 			Runner:     client,
 			Degrade:    sm,
 			SSFSignals: ssfSignals,
+			DBSCStore:  dbscStore,
 		})
 		fp = redisFP
 		ssfInvalidator = redisFP
+		dbscInvalidator = redisFP
 		leaseSyncer = redisadapter.NewDegradeLeaseStore(client)
 		winBackend := redisadapter.NewWindowBackend(client)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
@@ -378,8 +418,10 @@ func main() {
 	} else {
 		memWin := feature.NewMemoryWindowStore()
 		ssfSignals = ssf.NewMemorySignalStore()
+		dbscStore = dbsc.NewMemoryStore()
 		winFP := service.NewWindowFeatureProvider(memWin, nil)
 		winFP.SetSSFSignalStore(ssfSignals)
+		winFP.SetDBSCStore(dbscStore)
 		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
@@ -420,8 +462,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	dbscVerifier := dbsc.NewVerifier(dbsc.Config{
+		Store:        dbscStore,
+		Invalidator:  dbscInvalidator,
+		SessionTTL:   resolvedDBSCTTL,
+		ChallengeTTL: resolvedDBSCChallengeTTL,
+	})
+
 	srv := server.NewHTTPServer(svc)
 	srv.SetEventIngestor(ingestor)
+	srv.SetDBSCVerifier(dbscVerifier)
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
