@@ -94,6 +94,8 @@ var featureRegistry = map[string]Feature{
 	"recovery_aal_downgraded": {Key: "recovery_aal_downgraded", Definition: "账号恢复流程是否发生 AAL 降级", ImplType: "idp_recovery", Window: "request", Type: TypeBool, Status: StatusActive},
 	"agent_tool_call_cnt_1m":  {Key: "agent_tool_call_cnt_1m", Definition: "Agent 1 分钟内工具调用次数", ImplType: "redis_bucket_hash", Window: "1m", Type: TypeNumber, Status: StatusActive},
 	"agent_sensitive_tool":    {Key: "agent_sensitive_tool", Definition: "Agent 调用的目标工具是否为敏感工具", ImplType: "mcp_policy", Window: "request", Type: TypeBool, Status: StatusActive},
+	"ssf_session_revoked":     {Key: "ssf_session_revoked", Definition: "OpenID SSF/CAEP 会话撤销或凭证变更信号", ImplType: "ssf_signal_store", Window: "30m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"ssf_account_compromised": {Key: "ssf_account_compromised", Definition: "OpenID RISC 账号失陷高危信号", ImplType: "ssf_signal_store", Window: "30m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 
 	"legacy_ip_reputation": {Key: "legacy_ip_reputation", Definition: "旧版 IP 信誉分（已下线）", ImplType: "mysql_cached", Window: "lifetime", Type: TypeNumber, Status: StatusDeprecated},
 }

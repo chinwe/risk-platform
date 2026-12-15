@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -9,12 +10,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/chinwe/risk-platform/internal/adapter/audit"
+	"github.com/chinwe/risk-platform/internal/adapter/jwks"
 	redisadapter "github.com/chinwe/risk-platform/internal/adapter/redis"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
@@ -40,6 +44,75 @@ func (s *loggingActionSink) Emit(ctx context.Context, action ssf.RevocationActio
 		"issuer", action.Issuer,
 		"subject_id", action.Subject.ID,
 		"subject_sub", action.Subject.Sub,
+	)
+	return nil
+}
+
+type jsonlEventRecord struct {
+	PartitionKey string `json:"partitionKey"`
+	ssf.RevocationEvent
+}
+
+type jsonlEventPublisher struct {
+	mu   sync.Mutex
+	file *os.File
+}
+
+func newJSONLEventPublisher(path string) (*jsonlEventPublisher, error) {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &jsonlEventPublisher{file: f}, nil
+}
+
+func (p *jsonlEventPublisher) Publish(_ context.Context, partitionKey string, ev ssf.RevocationEvent) error {
+	raw, err := json.Marshal(jsonlEventRecord{
+		PartitionKey:    partitionKey,
+		RevocationEvent: ev,
+	})
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.file == nil {
+		return nil
+	}
+	if _, err := p.file.Write(append(raw, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (p *jsonlEventPublisher) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.file == nil {
+		return nil
+	}
+	err := p.file.Close()
+	p.file = nil
+	return err
+}
+
+type loggingEventPublisher struct {
+	logger *slog.Logger
+}
+
+func (p *loggingEventPublisher) Publish(_ context.Context, partitionKey string, ev ssf.RevocationEvent) error {
+	p.logger.Info("ssf eventbus publish",
+		"partition_key", partitionKey,
+		"event_id", ev.EventID,
+		"event_type", ev.EventType,
+		"action", ev.Action,
+		"tenant_id", ev.TenantID,
+		"subject_id", ev.SubjectID,
 	)
 	return nil
 }
@@ -71,6 +144,11 @@ func main() {
 	canaryPct := flag.Float64("canary-pct", 0, "Canary traffic percentage 0..100 (falls back to CANARY_PCT)")
 	shadowNonCanary := flag.Bool("shadow-non-canary", false, "Run shadow evaluation for non-canary traffic in canary mode (falls back to SHADOW_NON_CANARY)")
 	ssfSecret := flag.String("ssf-hmac-secret", "", "HS256 secret for POST /v1/signals/ssf (falls back to SSF_HMAC_SECRET)")
+	ssfJWKSURL := flag.String("ssf-jwks-url", "", "JWKS HTTP URL for RS256/ES256 SET verification (falls back to SSF_JWKS_URL)")
+	ssfJWKSFile := flag.String("ssf-jwks-file", "", "Static JWKS JSON file path for RS256/ES256 SET verification (falls back to SSF_JWKS_FILE)")
+	ssfJWKSCacheTTL := flag.Duration("ssf-jwks-cache-ttl", 5*time.Minute, "JWKS cache TTL (falls back to SSF_JWKS_CACHE_TTL)")
+	ssfSignalTTL := flag.Duration("ssf-signal-ttl", 30*time.Minute, "TTL for SSF reverse-write signals (falls back to SSF_SIGNAL_TTL)")
+	ssfEventBusJSONL := flag.String("ssf-eventbus-jsonl", "", "JSONL file path for async SSF EventPublisher output (falls back to SSF_EVENTBUS_JSONL)")
 	ssfIssuers := flag.String("ssf-issuers", "", "Comma-separated allowed SSF SET issuers")
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
@@ -131,6 +209,38 @@ func main() {
 	}
 	if resolvedLeaseTTL <= 0 {
 		logger.Error("degrade-lease-ttl must be positive", "value", resolvedLeaseTTL)
+		os.Exit(1)
+	}
+
+	resolvedJWKSCacheTTL := *ssfJWKSCacheTTL
+	if !explicitFlags["ssf-jwks-cache-ttl"] {
+		if envVal := resolveFlagOrEnv("", "SSF_JWKS_CACHE_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid SSF_JWKS_CACHE_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedJWKSCacheTTL = parsed
+		}
+	}
+	if resolvedJWKSCacheTTL <= 0 {
+		logger.Error("ssf-jwks-cache-ttl must be positive", "value", resolvedJWKSCacheTTL)
+		os.Exit(1)
+	}
+
+	resolvedSSFSignalTTL := *ssfSignalTTL
+	if !explicitFlags["ssf-signal-ttl"] {
+		if envVal := resolveFlagOrEnv("", "SSF_SIGNAL_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid SSF_SIGNAL_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedSSFSignalTTL = parsed
+		}
+	}
+	if resolvedSSFSignalTTL <= 0 {
+		logger.Error("ssf-signal-ttl must be positive", "value", resolvedSSFSignalTTL)
 		os.Exit(1)
 	}
 
@@ -243,14 +353,19 @@ func main() {
 	var redisFP *redisadapter.FeatureProvider
 	var leaseSyncer degrade.ClusterLeaseSyncer
 	var ingestor *feature.Ingestor
+	var ssfSignals ssf.SignalStore
+	var ssfInvalidator ssf.CacheInvalidator
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
+		ssfSignals = redisadapter.NewSSFSignalStore(client)
 		redisFP = redisadapter.NewFeatureProvider(redisadapter.Config{
-			Runner:  client,
-			Degrade: sm,
+			Runner:     client,
+			Degrade:    sm,
+			SSFSignals: ssfSignals,
 		})
 		fp = redisFP
+		ssfInvalidator = redisFP
 		leaseSyncer = redisadapter.NewDegradeLeaseStore(client)
 		winBackend := redisadapter.NewWindowBackend(client)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
@@ -262,7 +377,10 @@ func main() {
 		logger.Info("redis feature provider enabled", "addr", rAddr)
 	} else {
 		memWin := feature.NewMemoryWindowStore()
-		fp = service.NewWindowFeatureProvider(memWin, nil)
+		ssfSignals = ssf.NewMemorySignalStore()
+		winFP := service.NewWindowFeatureProvider(memWin, nil)
+		winFP.SetSSFSignalStore(ssfSignals)
+		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
 			HLL:         memWin,
@@ -328,7 +446,60 @@ func main() {
 		}
 	}
 
-	if secret := resolveFlagOrEnv(*ssfSecret, "SSF_HMAC_SECRET"); secret != "" {
+	resolvedSSFSecret := resolveFlagOrEnv(*ssfSecret, "SSF_HMAC_SECRET")
+	resolvedJWKSURL := resolveFlagOrEnv(*ssfJWKSURL, "SSF_JWKS_URL")
+	resolvedJWKSFile := resolveFlagOrEnv(*ssfJWKSFile, "SSF_JWKS_FILE")
+	resolvedEventBusJSONL := resolveFlagOrEnv(*ssfEventBusJSONL, "SSF_EVENTBUS_JSONL")
+
+	var ssfEventBus *ssf.AsyncEventBusSink
+	var jsonlPub *jsonlEventPublisher
+	if resolvedSSFSecret != "" || resolvedJWKSURL != "" || resolvedJWKSFile != "" {
+		var verifier ssf.TokenVerifier
+		var verifierMode string
+		if resolvedJWKSURL != "" || resolvedJWKSFile != "" {
+			jwksProv, err := jwks.NewProvider(jwks.Config{
+				URL:        resolvedJWKSURL,
+				StaticFile: resolvedJWKSFile,
+				CacheTTL:   resolvedJWKSCacheTTL,
+			})
+			if err != nil {
+				logger.Error("init ssf jwks provider failed", "err", err)
+				os.Exit(1)
+			}
+			verifier = ssf.AsymmetricVerifier{Keys: jwksProv}
+			verifierMode = "jwks"
+			srv.AddMetricsSource(jwksProv.PrometheusMetrics)
+		} else {
+			verifier = ssf.HS256Verifier{Secret: []byte(resolvedSSFSecret)}
+			verifierMode = "hs256"
+		}
+
+		var pub ssf.EventPublisher = &loggingEventPublisher{logger: logger}
+		if resolvedEventBusJSONL != "" {
+			jsonlPub, err = newJSONLEventPublisher(resolvedEventBusJSONL)
+			if err != nil {
+				logger.Error("init ssf eventbus jsonl publisher failed", "path", resolvedEventBusJSONL, "err", err)
+				os.Exit(1)
+			}
+			pub = jsonlPub
+		}
+		ssfEventBus = ssf.NewAsyncEventBusSink(pub, 1024)
+		srv.AddMetricsSource(ssfEventBus.PrometheusMetrics)
+
+		signalSink := &ssf.SignalStoreSink{
+			Store:       ssfSignals,
+			TTLSec:      int64(resolvedSSFSignalTTL.Seconds()),
+			Invalidator: ssfInvalidator,
+		}
+		multiSink := ssf.MultiActionSink{
+			&loggingActionSink{
+				mem:    ssf.NewMemoryActionSink(),
+				logger: logger,
+			},
+			signalSink,
+			ssfEventBus,
+		}
+
 		var issuers []string
 		for _, part := range strings.Split(*ssfIssuers, ",") {
 			if trimmed := strings.TrimSpace(part); trimmed != "" {
@@ -338,14 +509,16 @@ func main() {
 		rx := ssf.NewReceiver(ssf.Config{
 			AllowedIssuers:   issuers,
 			ExpectedAudience: *ssfAudience,
-			Verifier:         ssf.HS256Verifier{Secret: []byte(secret)},
-			Sink: &loggingActionSink{
-				mem:    ssf.NewMemoryActionSink(),
-				logger: logger,
-			},
+			Verifier:         verifier,
+			Sink:             multiSink,
 		})
 		srv.SetSSFReceiver(rx)
-		logger.Info("ssf receiver enabled", "issuers", issuers, "audience", *ssfAudience)
+		logger.Info("ssf receiver enabled",
+			"mode", verifierMode,
+			"issuers", issuers,
+			"audience", *ssfAudience,
+			"signal_ttl", resolvedSSFSignalTTL.String(),
+		)
 	}
 
 	syncCtx, cancelSync := context.WithCancel(context.Background())
@@ -463,6 +636,16 @@ func main() {
 	}
 	if err := httpSrv.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown error", "err", err)
+	}
+	if ssfEventBus != nil {
+		if err := ssfEventBus.Close(ctx); err != nil {
+			logger.Error("ssf eventbus close error", "err", err)
+		}
+	}
+	if jsonlPub != nil {
+		if err := jsonlPub.Close(); err != nil {
+			logger.Error("ssf eventbus jsonl close error", "err", err)
+		}
 	}
 	if auditStore != nil {
 		if err := auditStore.Close(ctx); err != nil {

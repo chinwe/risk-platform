@@ -1,0 +1,42 @@
+id: R-11
+name: SSF_ACCOUNT_COMPROMISED
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.1, AT1-5.3]
+desc: OpenID RISC 账号失陷高危信号：收到 account-compromised 且会话未绑定 DBSC 时立即阻断刷新并强制登出
+
+when:
+  event: session.refresh
+
+features:
+  - ssf_account_compromised
+  - dbsc_bound
+
+expr: "ssf_account_compromised == true and not dbsc_bound"
+
+priority: 99
+score: 95
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - force_logout: { scope: session }
+  - revoke_ticket: { scope: all }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: 收到 RISC 账号失陷信号且未绑定 DBSC
+    kind: hit
+    given: { ssf_account_compromised: true, dbsc_bound: false }
+    expect: REJECT
+  - name: 无 RISC 账号失陷信号的正常会话刷新
+    kind: miss
+    given: { ssf_account_compromised: false, dbsc_bound: false }
+    expect: PASS
+  - name: 收到 RISC 信号但会话已绑定 DBSC 硬件凭证
+    kind: boundary
+    given: { ssf_account_compromised: true, dbsc_bound: true }
+    expect: PASS

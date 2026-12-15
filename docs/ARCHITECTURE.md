@@ -161,7 +161,7 @@ sequenceDiagram
 
 ### 特征目录与缺失回退优先级
 
-特征字典（`internal/catalog/catalog.go`）统一登记 44 个 `ACTIVE` 特征（含 `dev_bind_attempt_cnt_uid`、`dev_rebind_owner_changed`、`dev_mtls_cert_valid` 等 VSaaS IoT/NVR 设备侧特征）、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
+特征字典（`internal/catalog/catalog.go`）统一登记 46 个 `ACTIVE` 特征（含 `dev_bind_attempt_cnt_uid`、`dev_rebind_owner_changed`、`dev_mtls_cert_valid` 与 `ssf_session_revoked`、`ssf_account_compromised`）、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
 
 1. **特征级默认值注入（`FallbackDefault`）**：若特征配置为 `default_value`（如 `dbsc_bound=false`、`dpop_bound=false`、`oauth_app_verified=false`、`dev_mtls_cert_valid=false`）**且**规则未显式声明 `on_missing: challenge`，则向求值上下文注入 `FallbackValue` 继续执行表达式。
 2. **挑战降级（`FallbackChallenge`）**：若规则声明 `on_missing: challenge` **或**特征配置为 `challenge`（如 `login_fail_accounts_ip24`、`geo_velocity_kmh`、`daily_export_minutes`、`dev_rebind_owner_changed`），则跳过该规则并记入 `outcome="fallback"`；若规则非 `shadow`，将本次决策提升至至少 `CHALLENGE` 并附加 `feature_fallback_challenge` obligation（无显式 challenge 动作时自动补齐 `{type: "mfa", method: "default"}`）。
@@ -184,6 +184,8 @@ sequenceDiagram
 | `R-09-PRO` | `DEVICE_CREDENTIAL_STUFFING_PRO_INSTALLER` | `device.credential_auth` (`payload.result == 'fail'`) | `active` | 95 | `CHALLENGE` | `AT2-1.1`, `AT2-1.2` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-09`：阈值放宽至 >=30 失败且（>=20 不同 SN 或 IDC/代理），触发 `webauthn` (`[totp, sms]`) |
 | `R-10` | `NVR_DEVICE_PROVISION_HIJACK` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | 全局基线：无有效 mTLS 硬件证书时的跨主重绑或 10m 绑定尝试 >=15，触发 `webauthn` (`[totp, sms]`) |
 | `R-10-PRO` | `NVR_DEVICE_PROVISION_PRO_INSTALLER` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-10`：批量装维阈值放宽至 >=80，同时保留无 mTLS 跨主重绑挑战 |
+| `R-11` | `SSF_ACCOUNT_COMPROMISED` | `session.refresh` | `active` | 99 | `REJECT` | `AT1-5.1`, `AT1-5.3` | OpenID RISC `account-compromised` 反写信号触发且未绑定 DBSC 时立即阻断刷新并强制登出，`short_circuit: true` |
+| `R-12` | `SSF_SESSION_REVOCATION_CHALLENGE` | `session.refresh` | `active` | 94 | `CHALLENGE` | `AT1-5.1` | OpenID SSF/CAEP 会话撤销或凭证变更反写信号（非 RISC 失陷）触发强 MFA (`webauthn`/`[totp, sms]`) |
 
 ### 编译期门禁错误码全表（`internal/engine/compiler.go`）
 
@@ -301,22 +303,29 @@ sequenceDiagram
 
 ## 7. OpenID SSF 信号接收与黑盒越权探测
 
-### OpenID SSF Push Delivery（`internal/ssf/ssf.go`）
+### OpenID SSF Push Delivery、非对称 JWKS 验签与反写闭环（`internal/ssf/`, `internal/adapter/jwks/`）
 
-`POST /v1/signals/ssf` 实现 RFC 8417（Security Event Token）与 RFC 8935（Push Delivery）：
+`POST /v1/signals/ssf` 实现 RFC 8417（Security Event Token）与 RFC 8935（Push Delivery），并打通在线风控反写与异步事件总线扇出：
 
-- **安全校验链**：强制 `Content-Type: application/secevent+jwt`、请求体上限 `256KB` -> HS256 JWS 验签 -> `jti`/`iss`/`events` 非空校验 -> `AllowedIssuers` 白名单校验 -> `ExpectedAudience` 校验 -> `iat` 时钟偏移校验（默认 `MaxSkewSec = 300s`）-> `jti` 防重放去重（默认 `JTITTLSec = 3600s`，重复事件幂等返回 `202 Accepted` 并计入 `outcome="duplicate"`）。
-- **CAEP 事件到处置动作映射**：
+- **纯标准库非对称验签与防 DoS JWKS 缓存**：
+  - `ssf.AsymmetricVerifier`（`internal/ssf/jwks.go`）严格仅允许 `RS256`（强制 RSA 模数 `>= 2048` bit）与 `ES256`（P-256 64 字节原始 IEEE P1363 `r||s` 签名），直接拒绝 `alg=none`、`HS256` 算法混淆或 `use != "sig"` 密钥；仅配置 `-ssf-hmac-secret` 时保留 `HS256Verifier` 兼容模式。
+  - `jwks.Provider`（`internal/adapter/jwks/provider.go`）支持 `-ssf-jwks-url`（1MB 响应上限、3s 超时）与 `-ssf-jwks-file`，按 `kid` 缓存 `CacheTTL`（默认 `5m`）；遇到未知 `kid` 时执行 `RefreshCooldown`（默认 `30s`）防 DoS 冷却保护，避免恶意随机 `kid` 击穿 IdP JWKS 端点。
+- **安全校验链**：强制 `Content-Type: application/secevent+jwt`、请求体上限 `256KB` -> JWS 验签 -> `jti`/`iss`/`events` 非空校验 -> `AllowedIssuers` 白名单校验 -> `ExpectedAudience` 校验 -> `iat` 时钟偏移校验（默认 `MaxSkewSec = 300s`）-> `jti` 防重放去重（默认 `JTITTLSec = 3600s`，重复事件幂等返回 `202 Accepted` 并计入 `outcome="duplicate"`）。
+- **CAEP / RISC 事件路由与信号分级**：
 
-| CAEP 事件 URI（`https://schemas.openid.net/secevent/caep/event-type/...`） | 触发处置动作 (`ActionType`) |
-|---|---|
-| `session-revoked` | `force_logout`, `revoke_ticket` |
-| `credential-change` | `force_logout`, `revoke_ticket` |
-| `token-claims-change` | `revoke_ticket` |
-| `assurance-level-change` | `require_mfa` |
-| `device-compliance-change` | `current_status == "not-compliant"` 时 `force_logout`，否则 `require_mfa` |
+| SSF 事件 URI | 触发处置动作 (`ActionType`) | 反写信号等级 (`SignalLevel`) |
+|---|---|---|
+| `caep/.../session-revoked` | `force_logout`, `revoke_ticket` | `caep_challenge` |
+| `caep/.../credential-change` | `force_logout`, `revoke_ticket` | `caep_challenge` |
+| `caep/.../token-claims-change` | `revoke_ticket` | `caep_challenge` |
+| `caep/.../assurance-level-change` | `require_mfa` | `caep_challenge` |
+| `caep/.../device-compliance-change` | `current_status == "not-compliant"` 时 `force_logout`，否则 `require_mfa` | `caep_challenge` |
+| `risc/.../account-compromised` | `force_logout`, `revoke_ticket` | `risc_compromised` |
+| `risc/.../account-credential-change-required` | `force_logout`, `require_mfa` | `risc_compromised` |
 
-- **RFC 8935 错误响应**：校验失败返回 HTTP `400` 与 `{"err":"...","description":"..."}`（错误码：`invalid_request`、`authentication_failed`、`invalid_issuer`、`invalid_audience`）；未配置 `-ssf-hmac-secret` 时返回 HTTP `501`（`not_configured`）。
+- **同步反写闭环（`SignalStoreSink` -> `POST /v1/risk/evaluate`）**：`SignalStore`（单机 `ssf.MemorySignalStore` 或 Redis `redis.SSFSignalStore` 键 `risk:ssf:{tenant}:{subject}` Lua 单调保强写入）在 TTL（`-ssf-signal-ttl`，默认 `30m`）内单调保留最高风险等级，写后即时失效 `session.refresh`/`auth.login`/`device.provision` L1 缓存；`FeatureProvider.Fetch` 自动注入 `ssf_session_revoked` / `ssf_account_compromised`，使紧随其后的 `session.refresh` 命中 `R-12`（`CHALLENGE`）或 `R-11`（`REJECT`）。
+- **异步事件总线扇出（`AsyncEventBusSink`）**：有界队列（默认容量 `1024`，满载非阻塞丢弃并计入 `dropped`）由单后台 worker 投递 `RevocationEvent` 至 Kafka-ready `EventPublisher` 接口（支持 `-ssf-eventbus-jsonl` 落盘，优雅停机时 `Close(ctx)` 排空）。
+- **RFC 8935 错误响应**：校验失败返回 HTTP `400` 与 `{"err":"...","description":"..."}`（错误码：`invalid_request`、`authentication_failed`、`invalid_issuer`、`invalid_audience`）；未配置 `-ssf-hmac-secret`/`-ssf-jwks-url`/`-ssf-jwks-file` 时返回 HTTP `501`（`not_configured`）。
 
 ### 黑盒越权探测 CLI（`cmd/authz-probe`, `internal/probe/probe.go`）
 
@@ -422,6 +431,8 @@ sequenceDiagram
 | `risk_degrade_state` | Gauge | `state` (`NORMAL`/`D1`/`D2`) | `internal/degrade/coordinator.go` |
 | `risk_degrade_sync_total` | Counter | `outcome` (`ok`/`error`) | `internal/degrade/coordinator.go` |
 | `risk_ssf_signals_total` | Counter | `event_type`, `outcome` (`accepted`/`duplicate`/`rejected`) | `internal/ssf/ssf.go` |
+| `risk_ssf_jwks_fetch_total` | Counter | `outcome` (`hit`/`miss_refresh`/`cooldown_skip`/`error`) | `internal/adapter/jwks/provider.go` |
+| `risk_ssf_eventbus_total` | Counter | `outcome` (`published`/`dropped`/`error`) | `internal/ssf/sink.go` |
 | `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
 | `risk_evaluate_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/server/http.go` (`internal/metrics/histogram.go`) |
@@ -452,6 +463,7 @@ sequenceDiagram
 | `TestE2E_VSaaSDeviceNVRRiskClosedLoop` | `device.credential_auth` / `device.provision` 实时摄入累加滑动窗口 -> `R-09`/`R-10` 消费端拦截挑战 vs `R-09-PRO`/`R-10-PRO` 安装商覆写放行（零白名单泄漏）及 `dev_mtls_cert_valid` 缺省值 / `dev_rebind_owner_changed` `FallbackChallenge` 闭环 |
 | `TestE2E_DistributedDegradeCoordinatorAndAdmin` | 双副本 `risk-service` 共享有状态 RESP2 `risk:degrade:leases` 租约哈希 -> Replica A `PUT /admin/v1/degrade` 切入 `D2` 后 Replica B 自动同步并对 `oauth.consent` fail-closed（`REJECT` + `degraded: true`），恢复 `NORMAL` 后双副本恢复 `PASS` 与 `risk_degrade_state`/`risk_admin_degrade_change_total` 断言 |
 | `TestE2E_HLLCardinalityIngestAndEvaluate` | 单机内存模式与有状态 RESP2 TCP 模式下 `POST /v1/events/ingest` `distinctGroup`/`distinctMember` 1m HLL 写入与去重 -> `POST /v1/risk/evaluate` 从 `payload.ip24`/`ip` 解析基数，不传合成特征即可触发 `R-01`（`PASS -> REJECT`）与 `R-09`（`PASS -> REJECT`）闭环 |
+| `TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop` | `httptest` JWKS 服务器提供 `ES256`/`RS256` 公钥 -> 推送 CAEP `session-revoked` 与 RISC `account-compromised` SET -> `POST /v1/risk/evaluate` (`session.refresh`) 即时触发 `R-12` (`CHALLENGE`) 与 `R-11` (`REJECT`)、`alg=none`/无效签名返回 `400 authentication_failed`、异步 JSONL `RevocationEvent` 落盘与 `risk_ssf_jwks_fetch_total`/`risk_ssf_eventbus_total` 指标断言 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

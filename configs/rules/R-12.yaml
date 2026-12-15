@@ -1,0 +1,41 @@
+id: R-12
+name: SSF_SESSION_REVOCATION_CHALLENGE
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.1]
+desc: OpenID SSF/CAEP 会话撤销或凭证变更信号：非 RISC 失陷场景下触发强 MFA 挑战重新认证
+
+when:
+  event: session.refresh
+
+features:
+  - ssf_session_revoked
+  - ssf_account_compromised
+
+expr: "ssf_session_revoked == true and not ssf_account_compromised"
+
+priority: 94
+score: 70
+decision: CHALLENGE
+short_circuit: false
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P2, dedup: 5m }
+
+tests:
+  - name: 收到 CAEP 会话撤销信号且非 RISC 账号失陷
+    kind: hit
+    given: { ssf_session_revoked: true, ssf_account_compromised: false }
+    expect: CHALLENGE
+  - name: 无 CAEP 会话撤销信号的正常刷新
+    kind: miss
+    given: { ssf_session_revoked: false, ssf_account_compromised: false }
+    expect: PASS
+  - name: 同时存在 RISC 账号失陷信号时交由 R-11 处置
+    kind: boundary
+    given: { ssf_session_revoked: true, ssf_account_compromised: true }
+    expect: PASS

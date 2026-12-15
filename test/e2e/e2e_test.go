@@ -4,12 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2094,5 +2100,187 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
 		wg.Wait()
+	}
+}
+
+func TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop(t *testing.T) {
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	ecJWK, err := ssf.JWKFromPublicKey("e2e-ec-1", &ecPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ec JWK: %v", err)
+	}
+	rsaJWK, err := ssf.JWKFromPublicKey("e2e-rsa-1", &rsaPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("rsa JWK: %v", err)
+	}
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ssf.JWKS{Keys: []ssf.JWK{ecJWK, rsaJWK}})
+	}))
+	defer jwksSrv.Close()
+
+	issuer := "https://idp.example.com"
+	audience := "https://risk-service.local/v1/signals/ssf"
+	busJSONL := filepath.Join(t.TempDir(), "ssf_eventbus.jsonl")
+
+	srv := startRiskService(t,
+		"-ssf-jwks-url="+jwksSrv.URL,
+		"-ssf-issuers="+issuer,
+		"-ssf-audience="+audience,
+		"-ssf-eventbus-jsonl="+busJSONL,
+	)
+
+	evalRefresh := func(reqID, subjectID string) evaluateResp {
+		t.Helper()
+		status, raw, view := postEvaluate(t, srv.base, map[string]any{
+			"requestId":   reqID,
+			"subjectType": "user",
+			"subjectId":   subjectID,
+			"tenantId":    "t_A",
+			"action":      "session.refresh",
+			"eventType":   "session.refresh",
+			"sid":         "sid-" + reqID,
+			"payload":     map[string]any{},
+			"features":    map[string]any{},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST /v1/risk/evaluate expected 200, got %d: %s", status, string(raw))
+		}
+		return view
+	}
+
+	before := evalRefresh("req-ssf-before-1", "u_ssf_1")
+	if before.Effect != "PASS" {
+		t.Fatalf("expected initial PASS for u_ssf_1, got %+v", before)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	postSET := func(rawToken string) (int, []byte) {
+		req, err := http.NewRequest(http.MethodPost, srv.base+"/v1/signals/ssf", strings.NewReader(rawToken))
+		if err != nil {
+			t.Fatalf("new ssf request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/secevent+jwt")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/signals/ssf: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, body
+	}
+
+	now := time.Now().Unix()
+	caepTok, err := ssf.SignES256(ssf.SETClaims{
+		Iss: issuer,
+		Iat: now,
+		Jti: "jti-e2e-es256-1",
+		Aud: ssf.Audience{audience},
+		SubID: &ssf.SubjectID{
+			Format:   "opaque",
+			ID:       "u_ssf_1",
+			TenantID: "t_A",
+		},
+		Events: map[string]map[string]any{
+			ssf.EventSessionRevoked: {"reason": "idp_logout"},
+		},
+	}, "e2e-ec-1", ecPriv)
+	if err != nil {
+		t.Fatalf("SignES256: %v", err)
+	}
+	if code, body := postSET(caepTok); code != http.StatusAccepted {
+		t.Fatalf("expected 202 for ES256 CAEP SET, got %d: %s", code, string(body))
+	}
+
+	afterCAEP := evalRefresh("req-ssf-after-caep", "u_ssf_1")
+	if afterCAEP.Effect != "CHALLENGE" || afterCAEP.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected CHALLENGE (CREDENTIAL_RISK) after CAEP session-revoked, got %+v", afterCAEP)
+	}
+
+	riscTok, err := ssf.SignRS256(ssf.SETClaims{
+		Iss: issuer,
+		Iat: now,
+		Jti: "jti-e2e-rs256-1",
+		Aud: ssf.Audience{audience},
+		SubID: &ssf.SubjectID{
+			Format:   "opaque",
+			ID:       "u_ssf_2",
+			TenantID: "t_A",
+		},
+		Events: map[string]map[string]any{
+			ssf.EventAccountCompromised: {"reason": "infostealer_cookie_theft"},
+		},
+	}, "e2e-rsa-1", rsaPriv)
+	if err != nil {
+		t.Fatalf("SignRS256: %v", err)
+	}
+	if code, body := postSET(riscTok); code != http.StatusAccepted {
+		t.Fatalf("expected 202 for RS256 RISC SET, got %d: %s", code, string(body))
+	}
+
+	afterRISC := evalRefresh("req-ssf-after-risc", "u_ssf_2")
+	if afterRISC.Effect != "REJECT" || afterRISC.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT (CREDENTIAL_RISK) after RISC account-compromised, got %+v", afterRISC)
+	}
+
+	parts := strings.Split(caepTok, ".")
+	noneHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"secevent+jwt"}`))
+	if code, body := postSET(noneHdr + "." + parts[1] + ".AAAA"); code != http.StatusBadRequest || !strings.Contains(string(body), "authentication_failed") {
+		t.Fatalf("expected 400 authentication_failed for alg=none, got %d: %s", code, string(body))
+	}
+	badSig := base64.RawURLEncoding.EncodeToString(make([]byte, 64))
+	if code, body := postSET(parts[0] + "." + parts[1] + "." + badSig); code != http.StatusBadRequest || !strings.Contains(string(body), "authentication_failed") {
+		t.Fatalf("expected 400 authentication_failed for invalid signature, got %d: %s", code, string(body))
+	}
+
+	waitForMetric(t, srv.base, `risk_ssf_eventbus_total{outcome="published"} 4`)
+	metrics := getMetrics(t, srv.base)
+	for _, want := range []string{
+		`risk_ssf_jwks_fetch_total{outcome="miss_refresh"} 1`,
+		`risk_ssf_jwks_fetch_total{outcome="hit"}`,
+		`risk_ssf_eventbus_total{outcome="published"} 4`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+
+	srv.terminateAndWait(t)
+
+	rawBus, err := os.ReadFile(busJSONL)
+	if err != nil {
+		t.Fatalf("read eventbus jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawBus)), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("expected >=4 RevocationEvent lines in %s, got %d:\n%s", busJSONL, len(lines), string(rawBus))
+	}
+	var sawCAEP, sawRISC bool
+	for _, line := range lines {
+		var rec struct {
+			PartitionKey string `json:"partitionKey"`
+			EventType    string `json:"eventType"`
+			SubjectID    string `json:"subjectId"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("decode eventbus line %q: %v", line, err)
+		}
+		if rec.PartitionKey == "t_A:u_ssf_1" && rec.EventType == ssf.EventSessionRevoked {
+			sawCAEP = true
+		}
+		if rec.PartitionKey == "t_A:u_ssf_2" && rec.EventType == ssf.EventAccountCompromised {
+			sawRISC = true
+		}
+	}
+	if !sawCAEP || !sawRISC {
+		t.Fatalf("expected both CAEP and RISC RevocationEvent records in %s (sawCAEP=%v sawRISC=%v):\n%s", busJSONL, sawCAEP, sawRISC, string(rawBus))
 	}
 }

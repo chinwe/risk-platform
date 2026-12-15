@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 13 {
-		t.Fatalf("expected 13 rules, got %d", len(specs))
+	if len(specs) != 15 {
+		t.Fatalf("expected 15 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
 		t.Fatalf("CompileAll failed on valid R-01..R-10: %v", err)
 	}
-	if len(rs.Rules) != 13 {
-		t.Fatalf("expected 13 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 15 {
+		t.Fatalf("expected 15 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
@@ -718,6 +718,99 @@ func TestVSaaSDeviceAndNVRRulesR09ToR10(t *testing.T) {
 				if !found {
 					t.Fatalf("expected obligation %q, got %v", tc.wantObligation, res.Obligations)
 				}
+			}
+		})
+	}
+}
+
+func TestSSFSignalReverseLoopRulesR11ToR12(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-15", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	cases := []struct {
+		name         string
+		features     map[string]any
+		wantEffect   model.Effect
+		wantCategory model.ReasonCategory
+		wantRuleID   string
+	}{
+		{
+			name: "R-11_hit_risc_compromised_without_dbsc",
+			features: map[string]any{
+				"ssf_account_compromised": true,
+				"ssf_session_revoked":     true,
+				"dbsc_bound":              false,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-11",
+		},
+		{
+			name: "R-11_boundary_risc_compromised_with_dbsc_bound",
+			features: map[string]any{
+				"ssf_account_compromised": true,
+				"ssf_session_revoked":     true,
+				"dbsc_bound":              true,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name: "R-12_hit_caep_session_revoked",
+			features: map[string]any{
+				"ssf_session_revoked":     true,
+				"ssf_account_compromised": false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-12",
+		},
+		{
+			name: "R-11_R-12_miss_clean_session_refresh",
+			features: map[string]any{
+				"ssf_session_revoked":     false,
+				"ssf_account_compromised": false,
+			},
+			wantEffect: model.EffectPass,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := eng.Evaluate(EvalInput{
+				EventType: "session.refresh",
+				SID:       "sid_ssf_" + tc.name,
+				TenantID:  "t_A",
+				SubjectID: "u_ssf",
+				Features:  tc.features,
+				NowMillis: 1700000000000,
+			})
+			if res.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (hits=%+v, skips=%+v)", tc.wantEffect, res.Effect, res.Hits, res.Skips)
+			}
+			if tc.wantRuleID != "" {
+				if len(res.Hits) != 1 || res.Hits[0].RuleID != tc.wantRuleID {
+					t.Fatalf("expected hit %s, got %+v", tc.wantRuleID, res.Hits)
+				}
+				if res.ReasonCategory != tc.wantCategory {
+					t.Fatalf("expected category %s, got %s", tc.wantCategory, res.ReasonCategory)
+				}
+			} else if len(res.Hits) != 0 {
+				t.Fatalf("expected no hits, got %+v", res.Hits)
 			}
 		})
 	}
