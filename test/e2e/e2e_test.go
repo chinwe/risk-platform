@@ -874,10 +874,14 @@ func TestE2E_SSFSignalPushDelivery(t *testing.T) {
 		t.Fatalf("expected duplicate SSF metric, got:\n%s", metrics)
 	}
 
-	tampered := token[:len(token)-1] + "A"
-	if tampered == token {
-		tampered = token[:len(token)-1] + "B"
+	parts := strings.Split(token, ".")
+	sig := parts[2]
+	if sig[0] == 'A' {
+		parts[2] = "Z" + sig[1:]
+	} else {
+		parts[2] = "A" + sig[1:]
 	}
+	tampered := strings.Join(parts, ".")
 	code, body = postSET("application/secevent+jwt", tampered)
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for tampered SET, got %d: %s", code, string(body))
@@ -1191,5 +1195,148 @@ func TestE2E_PostLoginDefenseAndFallbackSemantics(t *testing.T) {
 				t.Fatalf("expected obligation %q, got %v", tc.wantObligation, resp.Obligations)
 			}
 		})
+	}
+}
+
+func TestE2E_AdminPolicyRoutingAndRollback(t *testing.T) {
+	candDir := t.TempDir()
+	copyRulesDir(t, candDir)
+
+	candR01Path := filepath.Join(candDir, "R-01.yaml")
+	candR01Raw, err := os.ReadFile(candR01Path)
+	if err != nil {
+		t.Fatalf("read candidate R-01.yaml: %v", err)
+	}
+	tweaked := strings.Replace(string(candR01Raw), "decision: REJECT", "decision: CHALLENGE", 1)
+	tweaked = strings.ReplaceAll(tweaked, "expect: REJECT", "expect: CHALLENGE")
+	if err := os.WriteFile(candR01Path, []byte(tweaked), 0o644); err != nil {
+		t.Fatalf("write tweaked candidate R-01.yaml: %v", err)
+	}
+
+	adminAddr := reserveLoopbackAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminToken = "e2e-admin-secret"
+
+	srv := startRiskService(t,
+		"-admin-addr="+adminAddr,
+		"-admin-token="+adminToken,
+		"-candidate-rules-dir="+candDir,
+		"-candidate-version=v1-cand-e2e",
+		"-routing-mode=primary_only",
+	)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	dataAdminResp, err := client.Get(srv.base + "/admin/v1/policy/routing")
+	if err != nil {
+		t.Fatalf("GET data-plane /admin/v1/policy/routing: %v", err)
+	}
+	_ = dataAdminResp.Body.Close()
+	if dataAdminResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on data-plane admin path, got %d", dataAdminResp.StatusCode)
+	}
+
+	var unauthStatus int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(adminBase + "/admin/v1/policy/routing")
+		if err == nil {
+			unauthStatus = resp.StatusCode
+			_ = resp.Body.Close()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if unauthStatus != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on admin port without token, got %d", unauthStatus)
+	}
+
+	evalBurst := func(reqID string) evaluateResp {
+		t.Helper()
+		status, raw, resp := postEvaluate(t, srv.base, map[string]any{
+			"requestId":   reqID,
+			"subjectType": "user",
+			"subjectId":   "u_admin_1",
+			"tenantId":    "t_admin",
+			"action":      "auth.login",
+			"eventType":   "auth.login",
+			"sid":         "sid-admin-1",
+			"payload":     map[string]any{"result": "fail"},
+			"features": map[string]any{
+				"login_fail_accounts_ip24": 20,
+				"did_account_cnt_7d":       4,
+				"asn_type":                 "broadband",
+			},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST /v1/risk/evaluate expected 200, got %d: %s", status, string(raw))
+		}
+		return resp
+	}
+
+	before := evalBurst("req-admin-before")
+	if before.Effect != "REJECT" {
+		t.Fatalf("expected REJECT in primary_only mode, got %s", before.Effect)
+	}
+
+	putReq, err := http.NewRequest(http.MethodPut, adminBase+"/admin/v1/policy/routing", strings.NewReader(`{"mode":"canary","canaryPct":100,"actor":"e2e","reason":"cutover"}`))
+	if err != nil {
+		t.Fatalf("new PUT request: %v", err)
+	}
+	putReq.Header.Set("Authorization", "Bearer "+adminToken)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /admin/v1/policy/routing: %v", err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /admin/v1/policy/routing expected 200, got %d: %s", putResp.StatusCode, string(putBody))
+	}
+
+	during := evalBurst("req-admin-canary")
+	if during.Effect != "CHALLENGE" {
+		t.Fatalf("expected CHALLENGE after live canary 100%% cutover, got %s", during.Effect)
+	}
+
+	rbReq, err := http.NewRequest(http.MethodPost, adminBase+"/admin/v1/policy/rollback", strings.NewReader(`{"actor":"e2e","reason":"revert"}`))
+	if err != nil {
+		t.Fatalf("new rollback request: %v", err)
+	}
+	rbReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rbReq.Header.Set("Content-Type", "application/json")
+	rbResp, err := client.Do(rbReq)
+	if err != nil {
+		t.Fatalf("POST /admin/v1/policy/rollback: %v", err)
+	}
+	rbBody, _ := io.ReadAll(rbResp.Body)
+	_ = rbResp.Body.Close()
+	if rbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /admin/v1/policy/rollback expected 200, got %d: %s", rbResp.StatusCode, string(rbBody))
+	}
+	var rbView struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(rbBody, &rbView); err != nil {
+		t.Fatalf("decode rollback response: %v", err)
+	}
+	if rbView.Mode != "primary_only" {
+		t.Fatalf("expected mode primary_only after rollback, got %q", rbView.Mode)
+	}
+
+	after := evalBurst("req-admin-after")
+	if after.Effect != "REJECT" {
+		t.Fatalf("expected REJECT immediately after rollback, got %s", after.Effect)
+	}
+
+	metrics := getMetrics(t, srv.base)
+	for _, want := range []string{
+		`risk_admin_routing_change_total{action="update",outcome="success"} 1`,
+		`risk_admin_routing_change_total{action="rollback",outcome="success"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("expected /metrics to contain %q, got:\n%s", want, metrics)
+		}
 	}
 }

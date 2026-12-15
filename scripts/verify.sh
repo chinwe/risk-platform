@@ -88,8 +88,11 @@ open(p, "w").write(s)
 PY
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+ADMIN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 "${ROOT_DIR}/bin/risk-service" \
   -addr="127.0.0.1:${PORT}" \
+  -admin-addr="127.0.0.1:${ADMIN_PORT}" \
+  -admin-token="verify-admin-secret" \
   -rules-dir="${ROOT_DIR}/configs/rules" \
   -candidate-rules-dir="${SHADOW_CAND_DIR}" \
   -candidate-version="v1-shadow" \
@@ -336,6 +339,67 @@ text = open(sys.argv[1]).read()
 m = re.search(r'^risk_audit_write_total\{outcome="written"\}\s+(\d+)$', text, re.MULTILINE)
 assert m is not None and int(m.group(1)) >= 1, f"expected risk_audit_write_total written >= 1 in:\n{text}"
 PY
+
+DATA_ADMIN_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/admin/v1/policy/routing")"
+if [[ "$DATA_ADMIN_CODE" != "404" ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] data-plane /admin/v1/policy/routing expected 404, got ${DATA_ADMIN_CODE}" >&2
+  exit 1
+fi
+
+ADMIN_UNAUTH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${ADMIN_PORT}/admin/v1/policy/routing")"
+if [[ "$ADMIN_UNAUTH_CODE" != "401" ]]; then
+  FAILED_GATE="live_http_surface"
+  write_evidence "fail"
+  echo "[VERIFY_FAIL] unauthenticated admin GET expected 401, got ${ADMIN_UNAUTH_CODE}" >&2
+  exit 1
+fi
+
+ADMIN_PUT_OUT="${EVIDENCE_DIR}/last_admin_put.json"
+curl -fsS -X PUT "http://127.0.0.1:${ADMIN_PORT}/admin/v1/policy/routing" \
+  -H 'Authorization: Bearer verify-admin-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"canary","canaryPct":100,"actor":"verify","reason":"cutover"}' \
+  > "$ADMIN_PUT_OUT"
+
+ADMIN_CANARY_EVAL="${EVIDENCE_DIR}/last_evaluate_admin_canary.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-admin-canary","subjectType":"user","subjectId":"u_admin_verify","tenantId":"t_A","action":"auth.login","eventType":"auth.login","sid":"sid-admin-verify","payload":{"result":"fail"},"features":{"login_fail_accounts_ip24":25,"did_account_cnt_7d":4,"asn_type":"idc"}}' \
+  > "$ADMIN_CANARY_EVAL"
+run_gate "live_http_surface" python3 - "$ADMIN_CANARY_EVAL" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "CHALLENGE", f"expected CHALLENGE after live canary 100% cutover, got {d}"
+PY
+
+ADMIN_RB_OUT="${EVIDENCE_DIR}/last_admin_rollback.json"
+curl -fsS -X POST "http://127.0.0.1:${ADMIN_PORT}/admin/v1/policy/rollback" \
+  -H 'Authorization: Bearer verify-admin-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"actor":"verify","reason":"revert"}' \
+  > "$ADMIN_RB_OUT"
+run_gate "live_http_surface" python3 - "$ADMIN_RB_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["mode"] == "primary_only", f"expected primary_only after rollback, got {d}"
+PY
+
+ADMIN_AFTER_EVAL="${EVIDENCE_DIR}/last_evaluate_admin_rollback.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-admin-after","subjectType":"user","subjectId":"u_admin_verify","tenantId":"t_A","action":"auth.login","eventType":"auth.login","sid":"sid-admin-verify","payload":{"result":"fail"},"features":{"login_fail_accounts_ip24":25,"did_account_cnt_7d":4,"asn_type":"idc"}}' \
+  > "$ADMIN_AFTER_EVAL"
+run_gate "live_http_surface" python3 - "$ADMIN_AFTER_EVAL" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "REJECT", f"expected REJECT after rollback, got {d}"
+PY
+
+curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics_admin.txt"
+grep -q 'risk_admin_routing_change_total{action="update",outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics_admin.txt"
+grep -q 'risk_admin_routing_change_total{action="rollback",outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics_admin.txt"
 
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true

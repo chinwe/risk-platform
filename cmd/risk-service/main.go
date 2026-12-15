@@ -51,6 +51,8 @@ func resolveFlagOrEnv(flagVal, envKey string) string {
 
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
+	adminAddr := flag.String("admin-addr", "", "Control-plane HTTP listen address for policy routing admin API (falls back to ADMIN_ADDR)")
+	adminToken := flag.String("admin-token", "", "Bearer token for policy routing admin API (falls back to ADMIN_TOKEN)")
 	rulesDir := flag.String("rules-dir", "./configs/rules", "Directory containing rule YAML files")
 	version := flag.String("rule-version", "v1.0.0", "Initial ruleset version")
 	candidateRulesDir := flag.String("candidate-rules-dir", "", "Directory containing candidate rule YAML files (falls back to CANDIDATE_RULES_DIR)")
@@ -73,6 +75,13 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
+
+	resolvedAdminAddr := resolveFlagOrEnv(*adminAddr, "ADMIN_ADDR")
+	resolvedAdminToken := resolveFlagOrEnv(*adminToken, "ADMIN_TOKEN")
+	if resolvedAdminAddr != "" && resolvedAdminToken == "" {
+		logger.Error("admin-addr requires non-empty admin-token")
+		os.Exit(1)
+	}
 
 	candDir := resolveFlagOrEnv(*candidateRulesDir, "CANDIDATE_RULES_DIR")
 	candVer := *candidateVersion
@@ -208,6 +217,21 @@ func main() {
 		srv.AddMetricsSource(auditStore.PrometheusMetrics)
 	}
 
+	var adminHTTPSrv *http.Server
+	if resolvedAdminAddr != "" {
+		adminSrv, err := server.NewAdminServer(svc.Router(), resolvedAdminToken, logger)
+		if err != nil {
+			logger.Error("init admin server failed", "err", err)
+			os.Exit(1)
+		}
+		srv.AddMetricsSource(adminSrv.PrometheusMetrics)
+		adminHTTPSrv = &http.Server{
+			Addr:              resolvedAdminAddr,
+			Handler:           adminSrv.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
+
 	if secret := resolveFlagOrEnv(*ssfSecret, "SSF_HMAC_SECRET"); secret != "" {
 		var issuers []string
 		for _, part := range strings.Split(*ssfIssuers, ",") {
@@ -294,6 +318,16 @@ func main() {
 		}
 	}()
 
+	if adminHTTPSrv != nil {
+		go func() {
+			logger.Info("risk-service admin control plane listening", "addr", resolvedAdminAddr)
+			if err := adminHTTPSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("admin server error", "err", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
@@ -302,6 +336,11 @@ func main() {
 	srv.SetReady(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	if adminHTTPSrv != nil {
+		if err := adminHTTPSrv.Shutdown(ctx); err != nil {
+			logger.Error("admin graceful shutdown error", "err", err)
+		}
+	}
 	if err := httpSrv.Shutdown(ctx); err != nil {
 		logger.Error("graceful shutdown error", "err", err)
 	}
