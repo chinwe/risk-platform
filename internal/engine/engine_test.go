@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 15 {
-		t.Fatalf("expected 15 rules, got %d", len(specs))
+	if len(specs) != 16 {
+		t.Fatalf("expected 16 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
 		t.Fatalf("CompileAll failed on valid R-01..R-10: %v", err)
 	}
-	if len(rs.Rules) != 15 {
-		t.Fatalf("expected 15 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 16 {
+		t.Fatalf("expected 16 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
@@ -166,6 +166,39 @@ func TestPostLoginDefenseRulesR05ToR08(t *testing.T) {
 				"agent_tool_call_cnt_1m": 5,
 			},
 			wantEffect: model.EffectPass,
+		},
+		{
+			name:      "R-08_miss_agent_hitl_approved_bypass",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_sensitive_tool":   true,
+				"agent_hitl_approved":    true,
+				"dpop_bound":             false,
+				"agent_tool_call_cnt_1m": 25,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:      "R-13_hit_agent_scope_escalated",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_scope_escalated":  true,
+				"agent_delegation_depth": 2,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-13",
+		},
+		{
+			name:      "R-13_hit_agent_delegation_depth_exceeded",
+			eventType: "agent.tool_call",
+			features: map[string]any{
+				"agent_scope_escalated":  false,
+				"agent_delegation_depth": 4,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-13",
 		},
 	}
 

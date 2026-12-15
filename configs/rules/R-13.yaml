@@ -1,0 +1,42 @@
+id: R-13
+name: AGENT_DELEGATION_VIOLATION
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.4]
+desc: AI Agent OBO 委托链发生权限越权提权或委托深度超过上限，阻断工具调用
+
+when:
+  event: agent.tool_call
+
+features:
+  - agent_scope_escalated
+  - agent_delegation_depth
+
+expr: "agent_scope_escalated == true or jgt(agent_delegation_depth, 3.5)"
+
+priority: 97
+score: 90
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - suspend_action: { scope: session, duration: 30m }
+  - revoke_ticket: { scope: all }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: OBO 委托链存在越权提权
+    kind: hit
+    given: { agent_scope_escalated: true, agent_delegation_depth: 2 }
+    expect: REJECT
+  - name: OBO 委托链合法且深度在 3 跳以内
+    kind: miss
+    given: { agent_scope_escalated: false, agent_delegation_depth: 3 }
+    expect: PASS
+  - name: OBO 委托链无提权但深度达到 4 跳超限
+    kind: boundary
+    given: { agent_scope_escalated: false, agent_delegation_depth: 4 }
+    expect: REJECT

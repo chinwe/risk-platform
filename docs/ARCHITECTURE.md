@@ -161,7 +161,7 @@ sequenceDiagram
 
 ### 特征目录与缺失回退优先级
 
-特征字典（`internal/catalog/catalog.go`）统一登记 46 个 `ACTIVE` 特征（含 `dev_bind_attempt_cnt_uid`、`dev_rebind_owner_changed`、`dev_mtls_cert_valid` 与 `ssf_session_revoked`、`ssf_account_compromised`）、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
+特征字典（`internal/catalog/catalog.go`）统一登记 49 个 `ACTIVE` 特征（含 `dev_bind_attempt_cnt_uid`、`dev_rebind_owner_changed`、`dev_mtls_cert_valid`、`ssf_session_revoked`、`ssf_account_compromised` 以及 `agent_delegation_depth`、`agent_scope_escalated`、`agent_hitl_approved`）、1 个 `DEPRECATED` 特征（`legacy_ip_reputation`）以及 23 个威胁编号（`AT1-*`、`AT2-*`、`AT3-*`）。规则运行期遇到 `in.Features[fKey]` 缺失或为 `nil` 时，按以下优先级处理：
 
 1. **特征级默认值注入（`FallbackDefault`）**：若特征配置为 `default_value`（如 `dbsc_bound=false`、`dpop_bound=false`、`oauth_app_verified=false`、`dev_mtls_cert_valid=false`）**且**规则未显式声明 `on_missing: challenge`，则向求值上下文注入 `FallbackValue` 继续执行表达式。
 2. **挑战降级（`FallbackChallenge`）**：若规则声明 `on_missing: challenge` **或**特征配置为 `challenge`（如 `login_fail_accounts_ip24`、`geo_velocity_kmh`、`daily_export_minutes`、`dev_rebind_owner_changed`），则跳过该规则并记入 `outcome="fallback"`；若规则非 `shadow`，将本次决策提升至至少 `CHALLENGE` 并附加 `feature_fallback_challenge` obligation（无显式 challenge 动作时自动补齐 `{type: "mfa", method: "default"}`）。
@@ -179,13 +179,14 @@ sequenceDiagram
 | `R-05` | `SESSION_COOKIE_REPLAY` | `session.refresh` | `active` | 95 | `REJECT` | `AT1-5.1` | 未绑定 DBSC 且会话期 IP/ASN 与 JA4 指纹同时漂移（防 Infostealer 重放） |
 | `R-06` | `OAUTH_DEVICE_CODE_PHISHING` | `oauth.consent` | `active` | 92 | `REJECT` | `AT1-5.2` | OAuth Device Code 授权流 + 未认证应用 + 高危权限范围 |
 | `R-07` | `RECOVERY_AAL_DOWNGRADE` | `auth.recovery` | `active` | 96 | `REJECT` | `AT1-5.3` | `AAL2`/`AAL3` 高保障账号在找回恢复流程中发生保障等级降级 |
-| `R-08` | `AGENT_UNBOUND_SENSITIVE_CALL` | `agent.tool_call` | `active` | 85 | `CHALLENGE` | `AT1-5.4` | Agentic AI 调用敏感工具时未绑定 DPoP 或 1 分钟调用次数 >=20，触发 `step_up_approval` |
+| `R-08` | `AGENT_UNBOUND_SENSITIVE_CALL` | `agent.tool_call` | `active` | 85 | `CHALLENGE` | `AT1-5.4` | Agentic AI 调用敏感工具且未获人工 HITL 审批（`not agent_hitl_approved`）时，未绑定 DPoP 或 1 分钟调用次数 >=20 触发 `step_up_approval` |
 | `R-09` | `DEVICE_CREDENTIAL_STUFFING` | `device.credential_auth` (`payload.result == 'fail'`) | `active` | 95 | `REJECT` | `AT2-1.1`, `AT2-1.2` | 全局基线：单 SN 凭证失败 >=10 且（同 IP 不同 SN >=5 或 IDC/代理 ASN），`short_circuit: true` + `block_ip` |
 | `R-09-PRO` | `DEVICE_CREDENTIAL_STUFFING_PRO_INSTALLER` | `device.credential_auth` (`payload.result == 'fail'`) | `active` | 95 | `CHALLENGE` | `AT2-1.1`, `AT2-1.2` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-09`：阈值放宽至 >=30 失败且（>=20 不同 SN 或 IDC/代理），触发 `webauthn` (`[totp, sms]`) |
 | `R-10` | `NVR_DEVICE_PROVISION_HIJACK` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | 全局基线：无有效 mTLS 硬件证书时的跨主重绑或 10m 绑定尝试 >=15，触发 `webauthn` (`[totp, sms]`) |
 | `R-10-PRO` | `NVR_DEVICE_PROVISION_PRO_INSTALLER` | `device.provision` | `active` | 90 | `CHALLENGE` | `AT2-2.1` | `scope.tenant_tiers: [pro_installer]` 覆写 `R-10`：批量装维阈值放宽至 >=80，同时保留无 mTLS 跨主重绑挑战 |
 | `R-11` | `SSF_ACCOUNT_COMPROMISED` | `session.refresh` | `active` | 99 | `REJECT` | `AT1-5.1`, `AT1-5.3` | OpenID RISC `account-compromised` 反写信号触发且未绑定 DBSC 时立即阻断刷新并强制登出，`short_circuit: true` |
 | `R-12` | `SSF_SESSION_REVOCATION_CHALLENGE` | `session.refresh` | `active` | 94 | `CHALLENGE` | `AT1-5.1` | OpenID SSF/CAEP 会话撤销或凭证变更反写信号（非 RISC 失陷）触发强 MFA (`webauthn`/`[totp, sms]`) |
+| `R-13` | `AGENT_DELEGATION_VIOLATION` | `agent.tool_call` | `active` | 97 | `REJECT` | `AT1-5.4` | AI Agent OBO 委托链发生越权提权（`agent_scope_escalated == true`）或委托深度超过 3 跳（`jgt(agent_delegation_depth, 3.5)`），直接阻断并吊销票据，`short_circuit: true` |
 
 ### 编译期门禁错误码全表（`internal/engine/compiler.go`）
 
@@ -440,6 +441,7 @@ sequenceDiagram
 | `risk_event_ingest_total` | Counter | `outcome` (`accepted`/`duplicate`/`invalid`/`saturated`/`error`) | `internal/feature/ingest.go` |
 | `risk_event_ingest_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/feature/ingest.go` (`internal/metrics/histogram.go`) |
 | `risk_dbsc_ops_total` | Counter | `op` (`challenge`/`register`/`verify`/`revoke`/`replay_blocked`/`invalid`) | `internal/dbsc/dbsc.go` |
+| `risk_agent_gov_total` | Counter | `op` (`chain_ok`/`chain_escalated`/`chain_depth_exceeded`/`hitl_requested`/`hitl_approved`/`hitl_denied`/`hitl_matched`) | `internal/agentgov/gov.go` |
 
 ### 性能基准回归门禁（`make bench` / `scripts/bench_gate.sh`）
 
@@ -466,6 +468,7 @@ sequenceDiagram
 | `TestE2E_HLLCardinalityIngestAndEvaluate` | 单机内存模式与有状态 RESP2 TCP 模式下 `POST /v1/events/ingest` `distinctGroup`/`distinctMember` 1m HLL 写入与去重 -> `POST /v1/risk/evaluate` 从 `payload.ip24`/`ip` 解析基数，不传合成特征即可触发 `R-01`（`PASS -> REJECT`）与 `R-09`（`PASS -> REJECT`）闭环 |
 | `TestE2E_DBSCBindingAndSessionReplayClosedLoop` | `POST /v1/auth/dbsc/{challenge,register,verify,revoke}` ES256 PoP 绑定、单次挑战防重放、错误密钥 `401`、`dbsc_bound` 自动解析驱动 `R-05` `REJECT -> PASS -> REJECT` 闭环及 `risk_dbsc_ops_total` 指标断言 |
 | `TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop` | `httptest` JWKS 服务器提供 `ES256`/`RS256` 公钥 -> 推送 CAEP `session-revoked` 与 RISC `account-compromised` SET -> `POST /v1/risk/evaluate` (`session.refresh`) 即时触发 `R-12` (`CHALLENGE`) 与 `R-11` (`REJECT`)、`alg=none`/无效签名返回 `400 authentication_failed`、异步 JSONL `RevocationEvent` 落盘与 `risk_ssf_jwks_fetch_total`/`risk_ssf_eventbus_total` 指标断言 |
+| `TestE2E_AgentDelegationChainAndHITLApprovalClosedLoop` | AI Agent OBO 越权提权与 4 跳超限触发 `R-13` (`REJECT`)、合法衰减链敏感调用触发 `R-08` (`CHALLENGE`)、`POST /v1/agent/approvals` 建单、自审批 `403` 拦截、人工审批通过后同调用翻转 `PASS` 及 `risk_agent_gov_total` 指标断言 |
 
 
 ### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
@@ -473,6 +476,13 @@ sequenceDiagram
 - **纯内核 PoP 验证（`internal/dbsc`）**：使用 Go 标准库实现 W3C DBSC `ES256`/`RS256` Proof-of-Possession JWT 验签、RFC 7638 JWK Thumbprint（`Thumbprint`）、32 字节 `crypto/rand` 单次挑战 `nonce`（默认 TTL 2 分钟，`ConsumeChallenge` 原子消费防重放）及线程安全 `MemoryStore`。
 - **Redis 原子存储（`internal/adapter/redis/dbsc_store.go`）**：通过 Lua 脚本原子执行挑战写入/消费（`risk:dbsc:chal:{tenant}:{session}:{nonce}`）与会话绑定/查询/吊销（`risk:dbsc:sess:{tenant}:{session}`，默认 TTL 24 小时，支持 `-dbsc-ttl` / `-dbsc-challenge-ttl`）。
 - **HTTP 端点与特征闭环**：`POST /v1/auth/dbsc/{challenge,register,verify,revoke}` 管理硬件密钥绑定并在绑定/吊销后即时失效 L1 特征缓存；`WindowFeatureProvider` 与 `redis.FeatureProvider` 自动根据 `sid` / `payload.sessionId` 解析 `dbsc_bound` 注入 `POST /v1/risk/evaluate`（驱动 `R-05`、`R-11`）。
+
+### AI Agent OBO 委托链治理与 HITL 人工审批闭环（`internal/agentgov`, `internal/adapter/redis/agent_approval.go`）
+
+- **纯内核 OBO 委托链校验（`internal/agentgov`）**：`ValidateDelegationChain` 对 `payload.delegationChain` 强制执行单调权限衰减（子跳 `scopes` 必须是父跳严格子集，否则置位 `agent_scope_escalated=true`）、最大委托深度限制（默认 `-agent-max-delegation-depth=3`）与每跳过期校验，命中 `R-13`（`AGENT_DELEGATION_VIOLATION`）时短路阻断（`REJECT`）。
+- **HITL 人工二次审批状态机与防自审批**：`Governor` 管理 `PENDING -> APPROVED | DENIED` 审批工单生命周期（默认 `-agent-hitl-ttl=5m`），拒绝 `approverId == subjectId` 的自审批（`403 self_approval_forbidden`）及重复状态跃迁（`409 invalid_transition`），并在审批后主动失效 L1 `agent.tool_call` 缓存。
+- **Redis 原子存储（`internal/adapter/redis/agent_approval.go`）**：通过 Lua 脚本原子维护工单键 `risk:agent:hitl:{tenant}:{approvalID}` 与批准索引键 `risk:agent:hitl:idx:{tenant}:{subject}:{tool}:{argsHash}`（TTL 自动对齐 `expiresAt - nowSec`）。
+- **HTTP 端点与特征闭环**：提供 `POST /v1/agent/approvals`、`POST /v1/agent/approvals/{approve,deny}` 与 `GET /v1/agent/approvals/{id}`；`WindowFeatureProvider` 与 `redis.FeatureProvider` 在每次 `agent.tool_call` 评估时实时调用 `AssessToolCall` 注入 `agent_delegation_depth`、`agent_scope_escalated`、`agent_hitl_approved`（不将单次 OBO 链缓存到 L1），闭合 `R-08` `CHALLENGE -> PASS` 闭环并暴露 `risk_agent_gov_total` 指标。
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

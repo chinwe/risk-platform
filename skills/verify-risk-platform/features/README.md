@@ -22,4 +22,6 @@ User-facing journeys verified against real compiled binaries:
 
 17. DBSC hardware session binding & PoP (`dbsc-session-binding.md`): verifies `POST /v1/auth/dbsc/{challenge,register,verify,revoke}` `ES256`/`RS256` PoP verification, RFC 7638 JWK thumbprint, single-use challenge replay blocking, automatic `dbsc_bound` resolution in `POST /v1/risk/evaluate` (`R-05` `REJECT -> PASS -> REJECT`), and `risk_dbsc_ops_total` metrics.
 
+18. AI Agent OBO delegation governance & HITL step-up approval (`agent-delegation-hitl.md`): verifies `R-13` (`AGENT_DELEGATION_VIOLATION`) scope-escalation and max-depth `REJECT`, `POST /v1/agent/approvals` + self-approval `403` guard + distinct human `approve` (`200`), automatic `agent_hitl_approved` resolution flipping `R-08` `CHALLENGE -> PASS`, and `risk_agent_gov_total` metrics.
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

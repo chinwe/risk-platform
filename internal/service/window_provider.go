@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -17,6 +18,7 @@ type WindowFeatureProvider struct {
 	store      *feature.MemoryWindowStore
 	ssfSignals ssf.SignalStore
 	dbscStore  dbsc.Store
+	agentGov   *agentgov.Governor
 	nowFunc    func() time.Time
 }
 
@@ -42,6 +44,13 @@ func (p *WindowFeatureProvider) SetDBSCStore(store dbsc.Store) {
 		return
 	}
 	p.dbscStore = store
+}
+
+func (p *WindowFeatureProvider) SetAgentGovernor(gov *agentgov.Governor) {
+	if p == nil {
+		return
+	}
+	p.agentGov = gov
 }
 
 func ResolveSessionID(req DecideRequest) string {
@@ -103,6 +112,17 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 						out["dbsc_bound"] = true
 					}
 				}
+			}
+		}
+		eventType := req.EventType
+		if eventType == "" {
+			eventType = req.Action
+		}
+		if eventType == "agent.tool_call" && p.agentGov != nil {
+			if depth, escalated, approved, err := p.agentGov.AssessToolCall(ctx, req.TenantID, req.SubjectID, req.Payload); err == nil {
+				out["agent_delegation_depth"] = depth
+				out["agent_scope_escalated"] = escalated
+				out["agent_hitl_approved"] = approved
 			}
 		}
 	}

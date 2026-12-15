@@ -20,6 +20,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/adapter/audit"
 	"github.com/chinwe/risk-platform/internal/adapter/jwks"
 	redisadapter "github.com/chinwe/risk-platform/internal/adapter/redis"
+	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
@@ -154,6 +155,8 @@ func main() {
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
 	dbscTTL := flag.Duration("dbsc-ttl", 24*time.Hour, "TTL for DBSC bound sessions (falls back to DBSC_TTL)")
 	dbscChallengeTTL := flag.Duration("dbsc-challenge-ttl", 2*time.Minute, "TTL for DBSC single-use challenges (falls back to DBSC_CHALLENGE_TTL)")
+	agentMaxDelegationDepth := flag.Int("agent-max-delegation-depth", 3, "Max allowed AI Agent OBO delegation chain depth (falls back to AGENT_MAX_DELEGATION_DEPTH)")
+	agentHITLTTL := flag.Duration("agent-hitl-ttl", 5*time.Minute, "TTL for AI Agent HITL approval tickets (falls back to AGENT_HITL_TTL)")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
@@ -279,6 +282,38 @@ func main() {
 		os.Exit(1)
 	}
 
+	resolvedAgentMaxDepth := *agentMaxDelegationDepth
+	if !explicitFlags["agent-max-delegation-depth"] {
+		if envVal := resolveFlagOrEnv("", "AGENT_MAX_DELEGATION_DEPTH"); envVal != "" {
+			parsed, err := strconv.Atoi(envVal)
+			if err != nil {
+				logger.Error("invalid AGENT_MAX_DELEGATION_DEPTH", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedAgentMaxDepth = parsed
+		}
+	}
+	if resolvedAgentMaxDepth <= 0 {
+		logger.Error("agent-max-delegation-depth must be positive", "value", resolvedAgentMaxDepth)
+		os.Exit(1)
+	}
+
+	resolvedAgentHITLTTL := *agentHITLTTL
+	if !explicitFlags["agent-hitl-ttl"] {
+		if envVal := resolveFlagOrEnv("", "AGENT_HITL_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid AGENT_HITL_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedAgentHITLTTL = parsed
+		}
+	}
+	if resolvedAgentHITLTTL <= 0 {
+		logger.Error("agent-hitl-ttl must be positive", "value", resolvedAgentHITLTTL)
+		os.Exit(1)
+	}
+
 	maxInFlight := *ingestMaxInFlight
 	if !explicitFlags["ingest-max-inflight"] {
 		if envVal := resolveFlagOrEnv("", "INGEST_MAX_INFLIGHT"); envVal != "" {
@@ -392,17 +427,27 @@ func main() {
 	var ssfInvalidator ssf.CacheInvalidator
 	var dbscStore dbsc.Store
 	var dbscInvalidator dbsc.CacheInvalidator
+	var agentApprovalStore agentgov.ApprovalStore
+	var agentGov *agentgov.Governor
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
 		ssfSignals = redisadapter.NewSSFSignalStore(client)
 		dbscStore = redisadapter.NewDBSCStore(client)
+		agentApprovalStore = redisadapter.NewAgentApprovalStore(client)
 		redisFP = redisadapter.NewFeatureProvider(redisadapter.Config{
 			Runner:     client,
 			Degrade:    sm,
 			SSFSignals: ssfSignals,
 			DBSCStore:  dbscStore,
 		})
+		agentGov = agentgov.NewGovernor(agentgov.Config{
+			Store:       agentApprovalStore,
+			Invalidator: redisFP,
+			MaxDepth:    resolvedAgentMaxDepth,
+			ApprovalTTL: resolvedAgentHITLTTL,
+		})
+		redisFP.SetAgentGovernor(agentGov)
 		fp = redisFP
 		ssfInvalidator = redisFP
 		dbscInvalidator = redisFP
@@ -419,9 +464,16 @@ func main() {
 		memWin := feature.NewMemoryWindowStore()
 		ssfSignals = ssf.NewMemorySignalStore()
 		dbscStore = dbsc.NewMemoryStore()
+		agentApprovalStore = agentgov.NewMemoryApprovalStore()
+		agentGov = agentgov.NewGovernor(agentgov.Config{
+			Store:       agentApprovalStore,
+			MaxDepth:    resolvedAgentMaxDepth,
+			ApprovalTTL: resolvedAgentHITLTTL,
+		})
 		winFP := service.NewWindowFeatureProvider(memWin, nil)
 		winFP.SetSSFSignalStore(ssfSignals)
 		winFP.SetDBSCStore(dbscStore)
+		winFP.SetAgentGovernor(agentGov)
 		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
@@ -472,6 +524,7 @@ func main() {
 	srv := server.NewHTTPServer(svc)
 	srv.SetEventIngestor(ingestor)
 	srv.SetDBSCVerifier(dbscVerifier)
+	srv.SetAgentGovernor(agentGov)
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)

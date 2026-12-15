@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/feature"
@@ -24,6 +25,7 @@ type Config struct {
 	Degrade       *degrade.StateMachine
 	SSFSignals    ssf.SignalStore
 	DBSCStore     dbsc.Store
+	AgentGov      *agentgov.Governor
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -45,6 +47,7 @@ type FeatureProvider struct {
 	degrade       *degrade.StateMachine
 	ssfSignals    ssf.SignalStore
 	dbscStore     dbsc.Store
+	agentGov      *agentgov.Governor
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -85,6 +88,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		degrade:       cfg.Degrade,
 		ssfSignals:    cfg.SSFSignals,
 		dbscStore:     cfg.DBSCStore,
+		agentGov:      cfg.AgentGov,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -106,6 +110,13 @@ func (p *FeatureProvider) SetDBSCStore(store dbsc.Store) {
 		return
 	}
 	p.dbscStore = store
+}
+
+func (p *FeatureProvider) SetAgentGovernor(gov *agentgov.Governor) {
+	if p == nil {
+		return
+	}
+	p.agentGov = gov
 }
 
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
@@ -149,7 +160,19 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		p.cacheMu.RUnlock()
 		if ok && now.Before(entry.expiresAt) {
 			p.cacheHitCount.Add(1)
-			return mergeFeatures(entry.values, req.Features), nil
+			base := cloneFeatures(entry.values)
+			if eventType == "agent.tool_call" && p.agentGov != nil {
+				assessCtx, assessCancel := context.WithTimeout(ctx, p.sourceTimeout)
+				depth, escalated, approved, assessErr := p.agentGov.AssessToolCall(assessCtx, req.TenantID, req.SubjectID, req.Payload)
+				assessCancel()
+				if assessErr != nil {
+					return nil, assessErr
+				}
+				base["agent_delegation_depth"] = depth
+				base["agent_scope_escalated"] = escalated
+				base["agent_hitl_approved"] = approved
+			}
+			return mergeFeatures(base, req.Features), nil
 		}
 	}
 
@@ -216,6 +239,16 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 			expiresAt: now.Add(p.cacheTTL),
 		}
 		p.cacheMu.Unlock()
+	}
+
+	if eventType == "agent.tool_call" && p.agentGov != nil {
+		depth, escalated, approved, assessErr := p.agentGov.AssessToolCall(fetchCtx, req.TenantID, req.SubjectID, req.Payload)
+		if assessErr != nil {
+			return nil, assessErr
+		}
+		fetched["agent_delegation_depth"] = depth
+		fetched["agent_scope_escalated"] = escalated
+		fetched["agent_hitl_approved"] = approved
 	}
 
 	return mergeFeatures(fetched, req.Features), nil

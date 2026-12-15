@@ -2470,3 +2470,165 @@ func TestE2E_DBSCBindingAndSessionReplayClosedLoop(t *testing.T) {
 		}
 	}
 }
+
+
+func TestE2E_AgentDelegationChainAndHITLApprovalClosedLoop(t *testing.T) {
+	srv := startRiskService(t)
+	defer srv.terminateAndWait(t)
+
+	postJSON := func(path string, payload any) (int, []byte) {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", path, err)
+		}
+		resp, err := http.Post(srv.base+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("post %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	evalAgent := func(reqID string, payload map[string]any, features map[string]any) evaluateResp {
+		code, raw := postJSON("/v1/risk/evaluate", map[string]any{
+			"requestId":   reqID,
+			"subjectType": "agent",
+			"subjectId":   "agent_u1",
+			"tenantId":    "t_A",
+			"action":      "agent.tool_call",
+			"eventType":   "agent.tool_call",
+			"sid":         "sid-" + reqID,
+			"payload":     payload,
+			"features":    features,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("evaluate %s status %d: %s", reqID, code, string(raw))
+		}
+		var out evaluateResp
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode evaluate %s: %v", reqID, err)
+		}
+		return out
+	}
+
+	exp := time.Now().Unix() + 600
+
+	// 1. Scope-escalated OBO chain triggers R-13 (REJECT).
+	escResp := evalAgent("req-agent-esc", map[string]any{
+		"toolName": "delete_nvr_footage",
+		"argsHash": "sha256:esc1",
+		"delegationChain": []map[string]any{
+			{"actorId": "user_1", "subjectId": "agent_u1", "scopes": []string{"read:cam"}, "expiresAt": exp},
+			{"actorId": "agent_rogue", "subjectId": "agent_u1", "scopes": []string{"read:cam", "delete:nvr"}, "expiresAt": exp},
+		},
+	}, map[string]any{"agent_sensitive_tool": true, "dpop_bound": true})
+	if escResp.Effect != "REJECT" || escResp.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT (CREDENTIAL_RISK) for scope escalation, got %+v", escResp)
+	}
+
+	// 2. 4-hop OBO chain (depth=4 > 3) triggers R-13 (REJECT).
+	deepResp := evalAgent("req-agent-deep", map[string]any{
+		"toolName": "read_cam_status",
+		"argsHash": "sha256:deep1",
+		"delegationChain": []map[string]any{
+			{"actorId": "h1", "subjectId": "agent_u1", "scopes": []string{"read:cam"}, "expiresAt": exp},
+			{"actorId": "h2", "subjectId": "agent_u1", "scopes": []string{"read:cam"}, "expiresAt": exp},
+			{"actorId": "h3", "subjectId": "agent_u1", "scopes": []string{"read:cam"}, "expiresAt": exp},
+			{"actorId": "h4", "subjectId": "agent_u1", "scopes": []string{"read:cam"}, "expiresAt": exp},
+		},
+	}, map[string]any{"agent_sensitive_tool": false, "dpop_bound": true})
+	if deepResp.Effect != "REJECT" || deepResp.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT (CREDENTIAL_RISK) for 4-hop chain, got %+v", deepResp)
+	}
+
+	// 3. Valid attenuated chain + sensitive unbound tool triggers R-08 (CHALLENGE).
+	validPayload := map[string]any{
+		"toolName": "delete_nvr_footage",
+		"argsHash": "sha256:hitl1",
+		"delegationChain": []map[string]any{
+			{"actorId": "user_1", "subjectId": "agent_u1", "scopes": []string{"read:cam", "delete:nvr"}, "expiresAt": exp},
+			{"actorId": "agent_ops", "subjectId": "agent_u1", "scopes": []string{"delete:nvr"}, "expiresAt": exp},
+		},
+	}
+	chalResp := evalAgent("req-agent-chal", validPayload, map[string]any{"agent_sensitive_tool": true, "dpop_bound": false, "agent_tool_call_cnt_1m": 1})
+	if chalResp.Effect != "CHALLENGE" || chalResp.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected CHALLENGE (DEVICE_RISK) before HITL approval, got %+v", chalResp)
+	}
+
+	// 4. Create HITL approval ticket -> 201 PENDING.
+	code, rawCreate := postJSON("/v1/agent/approvals", map[string]string{
+		"tenantId":  "t_A",
+		"subjectId": "agent_u1",
+		"toolName":  "delete_nvr_footage",
+		"argsHash":  "sha256:hitl1",
+		"reason":    "approved incident cleanup",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create approval expected 201, got %d: %s", code, string(rawCreate))
+	}
+	var ticket struct {
+		ApprovalID string `json:"approvalId"`
+		Status     string `json:"status"`
+	}
+	if err := json.Unmarshal(rawCreate, &ticket); err != nil || ticket.ApprovalID == "" || ticket.Status != "PENDING" {
+		t.Fatalf("unexpected created ticket: %s (%v)", string(rawCreate), err)
+	}
+
+	// Verify GET /v1/agent/approvals/{id}.
+	getResp, err := http.Get(srv.base + "/v1/agent/approvals/" + ticket.ApprovalID + "?tenantId=t_A")
+	if err != nil {
+		t.Fatalf("get approval: %v", err)
+	}
+	defer getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("get approval expected 200, got %d", getResp.StatusCode)
+	}
+
+	// 5. Self-approval must be rejected with 403.
+	code, rawSelf := postJSON("/v1/agent/approvals/approve", map[string]string{
+		"tenantId":   "t_A",
+		"approvalId": ticket.ApprovalID,
+		"approverId": "agent_u1",
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("self-approval expected 403, got %d: %s", code, string(rawSelf))
+	}
+
+	// 6. Distinct human approver succeeds -> 200 APPROVED.
+	code, rawApprove := postJSON("/v1/agent/approvals/approve", map[string]string{
+		"tenantId":   "t_A",
+		"approvalId": ticket.ApprovalID,
+		"approverId": "sec_ops_1",
+	})
+	if code != http.StatusOK || !strings.Contains(string(rawApprove), `"status":"APPROVED"`) {
+		t.Fatalf("approve expected 200 APPROVED, got %d: %s", code, string(rawApprove))
+	}
+
+	// 7. Re-evaluate exact same agent.tool_call -> flips to PASS.
+	passResp := evalAgent("req-agent-pass", validPayload, map[string]any{"agent_sensitive_tool": true, "dpop_bound": false, "agent_tool_call_cnt_1m": 1})
+	if passResp.Effect != "PASS" {
+		t.Fatalf("expected PASS after HITL approval, got %+v", passResp)
+	}
+
+	// 8. Verify /metrics contains risk_agent_gov_total.
+	mResp, err := http.Get(srv.base + "/metrics")
+	if err != nil {
+		t.Fatalf("get metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	mRaw, _ := io.ReadAll(mResp.Body)
+	metricsText := string(mRaw)
+	for _, needle := range []string{
+		`risk_agent_gov_total{op="chain_escalated"} 1`,
+		`risk_agent_gov_total{op="chain_depth_exceeded"} 1`,
+		`risk_agent_gov_total{op="chain_ok"} 2`,
+		`risk_agent_gov_total{op="hitl_requested"} 1`,
+		`risk_agent_gov_total{op="hitl_approved"} 1`,
+		`risk_agent_gov_total{op="hitl_matched"} 1`,
+	} {
+		if !strings.Contains(metricsText, needle) {
+			t.Fatalf("expected metric %q in /metrics:\n%s", needle, metricsText)
+		}
+	}
+}
