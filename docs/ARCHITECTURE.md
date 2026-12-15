@@ -439,6 +439,7 @@ sequenceDiagram
 | `risk_feature_fetch_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/adapter/redis/provider.go` (`internal/metrics/histogram.go`) |
 | `risk_event_ingest_total` | Counter | `outcome` (`accepted`/`duplicate`/`invalid`/`saturated`/`error`) | `internal/feature/ingest.go` |
 | `risk_event_ingest_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/feature/ingest.go` (`internal/metrics/histogram.go`) |
+| `risk_dbsc_ops_total` | Counter | `op` (`challenge`/`register`/`verify`/`revoke`/`replay_blocked`/`invalid`) | `internal/dbsc/dbsc.go` |
 
 ### 性能基准回归门禁（`make bench` / `scripts/bench_gate.sh`）
 
@@ -463,7 +464,15 @@ sequenceDiagram
 | `TestE2E_VSaaSDeviceNVRRiskClosedLoop` | `device.credential_auth` / `device.provision` 实时摄入累加滑动窗口 -> `R-09`/`R-10` 消费端拦截挑战 vs `R-09-PRO`/`R-10-PRO` 安装商覆写放行（零白名单泄漏）及 `dev_mtls_cert_valid` 缺省值 / `dev_rebind_owner_changed` `FallbackChallenge` 闭环 |
 | `TestE2E_DistributedDegradeCoordinatorAndAdmin` | 双副本 `risk-service` 共享有状态 RESP2 `risk:degrade:leases` 租约哈希 -> Replica A `PUT /admin/v1/degrade` 切入 `D2` 后 Replica B 自动同步并对 `oauth.consent` fail-closed（`REJECT` + `degraded: true`），恢复 `NORMAL` 后双副本恢复 `PASS` 与 `risk_degrade_state`/`risk_admin_degrade_change_total` 断言 |
 | `TestE2E_HLLCardinalityIngestAndEvaluate` | 单机内存模式与有状态 RESP2 TCP 模式下 `POST /v1/events/ingest` `distinctGroup`/`distinctMember` 1m HLL 写入与去重 -> `POST /v1/risk/evaluate` 从 `payload.ip24`/`ip` 解析基数，不传合成特征即可触发 `R-01`（`PASS -> REJECT`）与 `R-09`（`PASS -> REJECT`）闭环 |
+| `TestE2E_DBSCBindingAndSessionReplayClosedLoop` | `POST /v1/auth/dbsc/{challenge,register,verify,revoke}` ES256 PoP 绑定、单次挑战防重放、错误密钥 `401`、`dbsc_bound` 自动解析驱动 `R-05` `REJECT -> PASS -> REJECT` 闭环及 `risk_dbsc_ops_total` 指标断言 |
 | `TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop` | `httptest` JWKS 服务器提供 `ES256`/`RS256` 公钥 -> 推送 CAEP `session-revoked` 与 RISC `account-compromised` SET -> `POST /v1/risk/evaluate` (`session.refresh`) 即时触发 `R-12` (`CHALLENGE`) 与 `R-11` (`REJECT`)、`alg=none`/无效签名返回 `400 authentication_failed`、异步 JSONL `RevocationEvent` 落盘与 `risk_ssf_jwks_fetch_total`/`risk_ssf_eventbus_total` 指标断言 |
+
+
+### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
+
+- **纯内核 PoP 验证（`internal/dbsc`）**：使用 Go 标准库实现 W3C DBSC `ES256`/`RS256` Proof-of-Possession JWT 验签、RFC 7638 JWK Thumbprint（`Thumbprint`）、32 字节 `crypto/rand` 单次挑战 `nonce`（默认 TTL 2 分钟，`ConsumeChallenge` 原子消费防重放）及线程安全 `MemoryStore`。
+- **Redis 原子存储（`internal/adapter/redis/dbsc_store.go`）**：通过 Lua 脚本原子执行挑战写入/消费（`risk:dbsc:chal:{tenant}:{session}:{nonce}`）与会话绑定/查询/吊销（`risk:dbsc:sess:{tenant}:{session}`，默认 TTL 24 小时，支持 `-dbsc-ttl` / `-dbsc-challenge-ttl`）。
+- **HTTP 端点与特征闭环**：`POST /v1/auth/dbsc/{challenge,register,verify,revoke}` 管理硬件密钥绑定并在绑定/吊销后即时失效 L1 特征缓存；`WindowFeatureProvider` 与 `redis.FeatureProvider` 自动根据 `sid` / `payload.sessionId` 解析 `dbsc_bound` 注入 `POST /v1/risk/evaluate`（驱动 `R-05`、`R-11`）。
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

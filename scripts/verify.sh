@@ -669,6 +669,137 @@ d = json.loads(raw)
 assert d["effect"] == "REJECT" and d["reasonCategory"] == "CREDENTIAL_RISK", f"expected R-01 REJECT/CREDENTIAL_RISK via HLL, got {d}"
 PY
 
+DBSC_PORT="$PORT" run_gate "live_http_surface" python3 - "$PORT" <<'PY'
+import base64, sys, json, subprocess, tempfile, time, urllib.request, os
+
+port = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("DBSC_PORT")
+base = f"http://127.0.0.1:{port}"
+
+def req_json(path, payload):
+    req = urllib.request.Request(
+        base + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode())
+
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+# 1. Unbound session triggers R-05 REJECT
+st, d = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-dbsc-1",
+    "subjectType": "user",
+    "subjectId": "u_verify_dbsc",
+    "tenantId": "t_A",
+    "action": "session.refresh",
+    "eventType": "session.refresh",
+    "sid": "sess-verify-dbsc",
+    "features": {"session_ip_asn_changed": True, "session_ja4_changed": True},
+})
+assert st == 200 and d["effect"] == "REJECT" and d["reasonCategory"] == "CREDENTIAL_RISK", f"expected R-05 REJECT before DBSC, got {d}"
+
+# 2. Issue challenge
+st, ch = req_json("/v1/auth/dbsc/challenge", {
+    "tenantId": "t_A",
+    "sessionId": "sess-verify-dbsc",
+    "subjectId": "u_verify_dbsc",
+})
+assert st == 200 and ch.get("nonce"), f"challenge failed: {ch}"
+
+# 3. Generate P-256 key with openssl and sign ES256 dbsc+jwt
+with tempfile.TemporaryDirectory() as td:
+    key_pem = os.path.join(td, "ec.pem")
+    subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_pem], check=True)
+    pub_txt = subprocess.check_output(["openssl", "ec", "-in", key_pem, "-pubout", "-text", "-noout"], stderr=subprocess.DEVNULL).decode()
+    hex_bytes = []
+    in_pub = False
+    for line in pub_txt.splitlines():
+        if "pub:" in line:
+            in_pub = True
+            continue
+        if in_pub:
+            s = line.strip()
+            if not s or s.startswith("ASN1"):
+                break
+            hex_bytes.extend(b for b in s.split(":") if b)
+    raw_pub = bytes(int(b, 16) for b in hex_bytes)
+    assert len(raw_pub) == 65 and raw_pub[0] == 4, f"unexpected EC pub len {len(raw_pub)}"
+    jwk = {
+        "kty": "EC",
+        "crv": "P-256",
+        "alg": "ES256",
+        "use": "sig",
+        "x": b64u(raw_pub[1:33]),
+        "y": b64u(raw_pub[33:65]),
+    }
+    hdr = b64u(json.dumps({"alg": "ES256", "typ": "dbsc+jwt", "jwk": jwk}, separators=(",", ":")).encode())
+    claims = b64u(json.dumps({"jti": ch["nonce"], "iat": int(time.time())}, separators=(",", ":")).encode())
+    signing_input = f"{hdr}.{claims}".encode()
+    der_sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_pem], input=signing_input)
+    # Parse ASN.1 DER SEQUENCE { INTEGER r, INTEGER s }
+    assert der_sig[0] == 0x30
+    idx = 2
+    if der_sig[1] & 0x80:
+        idx = 2 + (der_sig[1] & 0x7f)
+    assert der_sig[idx] == 0x02
+    r_len = der_sig[idx + 1]
+    r_bytes = der_sig[idx + 2 : idx + 2 + r_len]
+    idx = idx + 2 + r_len
+    assert der_sig[idx] == 0x02
+    s_len = der_sig[idx + 1]
+    s_bytes = der_sig[idx + 2 : idx + 2 + s_len]
+    r_fixed = r_bytes.lstrip(b"\x00").rjust(32, b"\x00")[-32:]
+    s_fixed = s_bytes.lstrip(b"\x00").rjust(32, b"\x00")[-32:]
+    proof = f"{hdr}.{claims}.{b64u(r_fixed + s_fixed)}"
+
+st, reg = req_json("/v1/auth/dbsc/register", {
+    "tenantId": "t_A",
+    "sessionId": "sess-verify-dbsc",
+    "subjectId": "u_verify_dbsc",
+    "proof": proof,
+})
+assert st == 200 and reg.get("bound") is True and reg.get("jkt"), f"register failed: {reg}"
+
+# 4. Evaluate again -> PASS
+st, d2 = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-dbsc-2",
+    "subjectType": "user",
+    "subjectId": "u_verify_dbsc",
+    "tenantId": "t_A",
+    "action": "session.refresh",
+    "eventType": "session.refresh",
+    "sid": "sess-verify-dbsc",
+    "features": {"session_ip_asn_changed": True, "session_ja4_changed": True},
+})
+assert st == 200 and d2["effect"] == "PASS", f"expected PASS after DBSC register, got {d2}"
+
+# 5. Revoke -> REJECT again
+st, rev = req_json("/v1/auth/dbsc/revoke", {
+    "tenantId": "t_A",
+    "sessionId": "sess-verify-dbsc",
+    "subjectId": "u_verify_dbsc",
+})
+assert st == 200 and rev.get("revoked") is True, f"revoke failed: {rev}"
+st, d3 = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-dbsc-3",
+    "subjectType": "user",
+    "subjectId": "u_verify_dbsc",
+    "tenantId": "t_A",
+    "action": "session.refresh",
+    "eventType": "session.refresh",
+    "sid": "sess-verify-dbsc",
+    "features": {"session_ip_asn_changed": True, "session_ja4_changed": True},
+})
+assert st == 200 and d3["effect"] == "REJECT", f"expected REJECT after DBSC revoke, got {d3}"
+
+with urllib.request.urlopen(base + "/metrics", timeout=5) as mresp:
+    metrics_txt = mresp.read().decode()
+assert 'risk_dbsc_ops_total{op="register"} 1' in metrics_txt, "missing risk_dbsc_ops_total register metric"
+PY
+
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
