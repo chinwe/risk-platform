@@ -18,6 +18,49 @@ func (s State) Degraded() bool {
 	return s != StateNormal
 }
 
+func (s State) Valid() bool {
+	switch s {
+	case StateNormal, StateD1, StateD2:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s State) Level() int {
+	switch s {
+	case StateNormal:
+		return 0
+	case StateD1:
+		return 1
+	case StateD2:
+		return 2
+	default:
+		return -1
+	}
+}
+
+func StateFromLevel(level int64) State {
+	switch level {
+	case 1:
+		return StateD1
+	case 2:
+		return StateD2
+	default:
+		return StateNormal
+	}
+}
+
+func StrongestState(a, b State) State {
+	if b.Level() > a.Level() {
+		return b
+	}
+	if a.Valid() {
+		return a
+	}
+	return StateNormal
+}
+
 type Verdict struct {
 	FailClosed bool
 	ForceMFA   bool

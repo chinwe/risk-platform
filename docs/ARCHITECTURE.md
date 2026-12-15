@@ -270,6 +270,7 @@ sequenceDiagram
   - `device.provision` -> `dev_bind_attempt_cnt_uid`（`bucket=10s, window=600s`）
   - 其他事件默认 -> `deny_cnt_uid`（`bucket=10s, window=300s`）
 - **L1 缓存与健康反馈**：单源超时默认 `15ms`，本地 L1 缓存默认 `CacheTTL = 2s`（按 `tenantId|subjectId|eventType` 缓存）；内部维护 32 样本环形健康窗口（`HealthWindow = 32`），每次远程拉取后实时计算错误率与 P99 延迟并回调 `degrade.StateMachine.OnSignal`。
+- **分布式降级协调器与单键原子租约（`internal/degrade/coordinator.go`, `internal/adapter/redis/degrade_lease.go`）**：`degrade.Coordinator` 合并本机 `StateMachine`、运维手动覆写（`admin:manual`）与集群租约状态（`StrongestState` 取最高降级等级），并通过 `redis.DegradeLeaseStore` 执行单键 Hash Lua（`risk:degrade:leases`）原子写入/清理租约并惰性淘汰过期成员；Redis 不可用时缓存租约到期自动退回本机状态机，不阻塞在线决策。
 
 ### 实时事件摄入与滑动窗口写路径（`internal/feature/ingest.go`, `internal/adapter/redis/ingestor.go`）
 
@@ -352,6 +353,8 @@ sequenceDiagram
 | `GET /admin/v1/policy/routing` | 查询当前策略路由快照状态 | `200 OK` | 返回 `RoutingStateView`（`mode`, `primaryVersion`, `candidateVersion`, `hasCandidate`, `canaryBasisPoints`, `canaryPct`, `shadowNonCanary`） |
 | `PUT /admin/v1/policy/routing` | 运行时无锁切换路由模式与灰度比例 | `200 OK` | 支持 `canaryPct` (`0..100`) 或 `canaryBasisPoints` (`0..10000`) 二选一；非法模式/越界/缺候选集返回 `400` |
 | `POST /admin/v1/policy/rollback` | 一键幂等回退至 `primary_only` | `200 OK` | 可选 `{"actor","reason"}` 请求体；重置 `canaryBasisPoints=0`、`shadowNonCanary=false` 且保留 `Candidate` |
+| `GET /admin/v1/degrade` | 查询本机与集群分布式降级协调状态 | `200 OK` | 返回 `CoordinatorStatus`（`effectiveState`, `localState`, `clusterState`, `manualState`, `manualExpiresAt`, `hardCapEscalated`, `replicaId`, `clusterSynced`）；未配置协调器返回 `501` |
+| `PUT /admin/v1/degrade` | 手动触发或解除集群降级演练（`D1`/`D2`/`NORMAL`） | `200 OK` | `ttlSec` 默认 `300`、上限 `86400`；置 `NORMAL` 立即删除 Redis `admin:manual` 租约并全副本恢复，非法状态/越界返回 `400` |
 
 ### CLI 参数与环境变量
 
@@ -374,6 +377,9 @@ sequenceDiagram
 | `-ssf-audience` | — | `https://risk-service.local/v1/signals/ssf` | 期望 SSF SET Audience |
 | `-redis-addr` | `REDIS_ADDR` | `""` | Redis TCP 地址（非空即启用 Redis 特征适配层） |
 | `-redis-password` | `REDIS_PASSWORD` | `""` | Redis `AUTH` 密码 |
+| `-replica-id` | `REPLICA_ID` | `hostname-pid` | 多副本分布式降级租约成员标识 |
+| `-degrade-sync-interval` | `DEGRADE_SYNC_INTERVAL` | `2s` | Redis 分布式降级租约后台同步周期（必须 `> 0`） |
+| `-degrade-lease-ttl` | `DEGRADE_LEASE_TTL` | `10s` | Redis 分布式降级租约存活时间（必须 `> 0`） |
 | `-ingest-max-inflight` | `INGEST_MAX_INFLIGHT` | `64` | 事件摄入最大并发在途写入数（必须 `> 0`，满载返回 `429`） |
 | `-audit-jsonl` | `AUDIT_JSONL` | `""` | 异步 JSONL 决策审计落盘路径 |
 
@@ -411,6 +417,9 @@ sequenceDiagram
 | `risk_shadow_diff_total` | Counter | `from`, `to`, `primary_version`, `shadow_version` | `internal/engine/router.go` |
 | `risk_policy_reload_total` | Counter | `outcome` (`success`/`rejected`) | `internal/engine/router.go` |
 | `risk_admin_routing_change_total` | Counter | `action` (`update`/`rollback`), `outcome` (`success`/`rejected`/`unauthorized`) | `internal/server/admin.go` |
+| `risk_admin_degrade_change_total` | Counter | `outcome` (`success`/`rejected`/`unauthorized`) | `internal/server/admin.go` |
+| `risk_degrade_state` | Gauge | `state` (`NORMAL`/`D1`/`D2`) | `internal/degrade/coordinator.go` |
+| `risk_degrade_sync_total` | Counter | `outcome` (`ok`/`error`) | `internal/degrade/coordinator.go` |
 | `risk_ssf_signals_total` | Counter | `event_type`, `outcome` (`accepted`/`duplicate`/`rejected`) | `internal/ssf/ssf.go` |
 | `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
@@ -425,7 +434,7 @@ sequenceDiagram
 
 ### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
 
-`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 11 大端到端场景：
+`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 12 大端到端场景：
 
 | 测试用例 | 验证范围 |
 |---|---|
@@ -440,6 +449,7 @@ sequenceDiagram
 | `TestE2E_AdminPolicyRoutingAndRollback` | 数据面 `/admin/*` 返回 `404` 隔离、控制面无 Token `401`、Bearer 鉴权在线切换 `canary 100%` 即时生效、幂等 `rollback` 瞬时恢复 `primary_only` 与 `risk_admin_routing_change_total` 指标 |
 | `TestE2E_EventIngestClosedLoopAndRedis` | 单机内存模式与有状态 Redis TCP 模式下 `POST /v1/events/ingest` 幂等累加、L1 缓存即时失效、读后写触发 `R-08` 从 `PASS` 翻转为 `CHALLENGE`（`DEVICE_RISK`）及 `/metrics` 计数与直方图断言 |
 | `TestE2E_VSaaSDeviceNVRRiskClosedLoop` | `device.credential_auth` / `device.provision` 实时摄入累加滑动窗口 -> `R-09`/`R-10` 消费端拦截挑战 vs `R-09-PRO`/`R-10-PRO` 安装商覆写放行（零白名单泄漏）及 `dev_mtls_cert_valid` 缺省值 / `dev_rebind_owner_changed` `FallbackChallenge` 闭环 |
+| `TestE2E_DistributedDegradeCoordinatorAndAdmin` | 双副本 `risk-service` 共享有状态 RESP2 `risk:degrade:leases` 租约哈希 -> Replica A `PUT /admin/v1/degrade` 切入 `D2` 后 Replica B 自动同步并对 `oauth.consent` fail-closed（`REJECT` + `degraded: true`），恢复 `NORMAL` 后双副本恢复 `PASS` 与 `risk_degrade_state`/`risk_admin_degrade_change_total` 断言 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

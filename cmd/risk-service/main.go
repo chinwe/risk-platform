@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -50,6 +51,14 @@ func resolveFlagOrEnv(flagVal, envKey string) string {
 	return strings.TrimSpace(os.Getenv(envKey))
 }
 
+func defaultReplicaID() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "risk-service"
+	}
+	return fmt.Sprintf("%s-%d", host, os.Getpid())
+}
+
 func main() {
 	addr := flag.String("addr", ":8080", "HTTP listen address")
 	adminAddr := flag.String("admin-addr", "", "Control-plane HTTP listen address for policy routing admin API (falls back to ADMIN_ADDR)")
@@ -66,6 +75,9 @@ func main() {
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
+	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
+	degradeSyncInterval := flag.Duration("degrade-sync-interval", 2*time.Second, "Background interval for Redis degrade lease sync (falls back to DEGRADE_SYNC_INTERVAL)")
+	degradeLeaseTTL := flag.Duration("degrade-lease-ttl", 10*time.Second, "Lease TTL for distributed degrade state in Redis (falls back to DEGRADE_LEASE_TTL)")
 	ingestMaxInFlight := flag.Int("ingest-max-inflight", 64, "Max concurrent in-flight event ingest writes (falls back to INGEST_MAX_INFLIGHT)")
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
 	flag.Parse()
@@ -82,6 +94,43 @@ func main() {
 	resolvedAdminToken := resolveFlagOrEnv(*adminToken, "ADMIN_TOKEN")
 	if resolvedAdminAddr != "" && resolvedAdminToken == "" {
 		logger.Error("admin-addr requires non-empty admin-token")
+		os.Exit(1)
+	}
+
+	resolvedReplicaID := resolveFlagOrEnv(*replicaID, "REPLICA_ID")
+	if resolvedReplicaID == "" {
+		resolvedReplicaID = defaultReplicaID()
+	}
+
+	resolvedSyncInterval := *degradeSyncInterval
+	if !explicitFlags["degrade-sync-interval"] {
+		if envVal := resolveFlagOrEnv("", "DEGRADE_SYNC_INTERVAL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DEGRADE_SYNC_INTERVAL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedSyncInterval = parsed
+		}
+	}
+	if resolvedSyncInterval <= 0 {
+		logger.Error("degrade-sync-interval must be positive", "value", resolvedSyncInterval)
+		os.Exit(1)
+	}
+
+	resolvedLeaseTTL := *degradeLeaseTTL
+	if !explicitFlags["degrade-lease-ttl"] {
+		if envVal := resolveFlagOrEnv("", "DEGRADE_LEASE_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DEGRADE_LEASE_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedLeaseTTL = parsed
+		}
+	}
+	if resolvedLeaseTTL <= 0 {
+		logger.Error("degrade-lease-ttl must be positive", "value", resolvedLeaseTTL)
 		os.Exit(1)
 	}
 
@@ -192,6 +241,7 @@ func main() {
 
 	var fp service.FeatureProvider
 	var redisFP *redisadapter.FeatureProvider
+	var leaseSyncer degrade.ClusterLeaseSyncer
 	var ingestor *feature.Ingestor
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
@@ -201,6 +251,7 @@ func main() {
 			Degrade: sm,
 		})
 		fp = redisFP
+		leaseSyncer = redisadapter.NewDegradeLeaseStore(client)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     redisadapter.NewWindowBackend(client),
 			Invalidator: redisFP,
@@ -216,6 +267,13 @@ func main() {
 		})
 	}
 
+	coord := degrade.NewCoordinator(degrade.CoordinatorConfig{
+		Machine:   sm,
+		Syncer:    leaseSyncer,
+		ReplicaID: resolvedReplicaID,
+		LeaseTTL:  resolvedLeaseTTL,
+	})
+
 	var store service.DecisionStore = service.NewMemoryDecisionStore()
 	var auditStore *audit.JSONLDecisionStore
 	if aPath := resolveFlagOrEnv(*auditJSONL, "AUDIT_JSONL"); aPath != "" {
@@ -229,6 +287,7 @@ func main() {
 	}
 
 	svc := service.NewRiskDecideService(eng, fp, sm, store)
+	svc.SetDegradeSource(coord)
 	if err := svc.Router().Swap(&engine.PolicySnapshot{
 		Primary:           ruleSet,
 		Candidate:         candidateRS,
@@ -242,6 +301,7 @@ func main() {
 
 	srv := server.NewHTTPServer(svc)
 	srv.SetEventIngestor(ingestor)
+	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
 	}
@@ -256,6 +316,7 @@ func main() {
 			logger.Error("init admin server failed", "err", err)
 			os.Exit(1)
 		}
+		adminSrv.SetDegradeCoordinator(coord)
 		srv.AddMetricsSource(adminSrv.PrometheusMetrics)
 		adminHTTPSrv = &http.Server{
 			Addr:              resolvedAdminAddr,
@@ -282,6 +343,29 @@ func main() {
 		})
 		srv.SetSSFReceiver(rx)
 		logger.Info("ssf receiver enabled", "issuers", issuers, "audience", *ssfAudience)
+	}
+
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	defer cancelSync()
+	if leaseSyncer != nil {
+		logger.Info("distributed degrade lease sync enabled",
+			"replica_id", resolvedReplicaID,
+			"sync_interval", resolvedSyncInterval.String(),
+			"lease_ttl", resolvedLeaseTTL.String(),
+		)
+		go func() {
+			coord.SyncOnce(syncCtx)
+			ticker := time.NewTicker(resolvedSyncInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-syncCtx.Done():
+					return
+				case <-ticker.C:
+					coord.SyncOnce(syncCtx)
+				}
+			}
+		}()
 	}
 
 	httpSrv := &http.Server{
@@ -365,6 +449,7 @@ func main() {
 	<-stop
 
 	logger.Info("shutting down gracefully")
+	cancelSync()
 	srv.SetReady(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

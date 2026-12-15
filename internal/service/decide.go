@@ -37,6 +37,10 @@ type FeatureProvider interface {
 	Fetch(ctx context.Context, req DecideRequest) (map[string]any, error)
 }
 
+type DegradeStateSource interface {
+	State() degrade.State
+}
+
 type StaticFeatureProvider struct {
 	Features map[string]any
 }
@@ -86,12 +90,13 @@ type idempHold struct {
 }
 
 type RiskDecideService struct {
-	engine   *engine.RuleEngine
-	router   *engine.PolicyRouter
-	features FeatureProvider
-	degrade  *degrade.StateMachine
-	store    DecisionStore
-	seq      atomic.Int64
+	engine        *engine.RuleEngine
+	router        *engine.PolicyRouter
+	features      FeatureProvider
+	degrade       *degrade.StateMachine
+	degradeSource DegradeStateSource
+	store         DecisionStore
+	seq           atomic.Int64
 
 	idempMu sync.Mutex
 	idemp   map[string]idempHold
@@ -128,6 +133,20 @@ func (s *RiskDecideService) SetPolicyRouter(r *engine.PolicyRouter) {
 	}
 }
 
+func (s *RiskDecideService) SetDegradeSource(src DegradeStateSource) {
+	s.degradeSource = src
+}
+
+func (s *RiskDecideService) currentDegradeState() degrade.State {
+	if s.degradeSource != nil {
+		return s.degradeSource.State()
+	}
+	if s.degrade != nil {
+		return s.degrade.State()
+	}
+	return degrade.StateNormal
+}
+
 func (s *RiskDecideService) Store() DecisionStore {
 	return s.store
 }
@@ -156,7 +175,7 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 	decisionID := fmt.Sprintf("dec_%d_%d", nowMs, s.seq.Add(1))
 	evalAt := time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
 
-	dState := s.degrade.State()
+	dState := s.currentDegradeState()
 	if dState.Degraded() {
 		return s.buildDegradedDecision(ctx, req, subject, decisionID, dState, nowMs, evalAt, start)
 	}
