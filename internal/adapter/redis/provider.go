@@ -26,25 +26,6 @@ type Config struct {
 	NowFunc       func() time.Time
 }
 
-type windowQuery struct {
-	featureKey string
-	bucketSec  int
-	windowSec  int
-}
-
-var eventWindowQueries = map[string]windowQuery{
-	"auth.login":      {featureKey: "login_fail_cnt_uid", bucketSec: 10, windowSec: 300},
-	"sms.send":        {featureKey: "sms_send_cnt_phone", bucketSec: 10, windowSec: 3600},
-	"video.play":      {featureKey: "ticket_issue_cnt_uid", bucketSec: 10, windowSec: 3600},
-	"agent.tool_call": {featureKey: "agent_tool_call_cnt_1m", bucketSec: 10, windowSec: 60},
-}
-
-var defaultWindowQuery = windowQuery{
-	featureKey: "deny_cnt_uid",
-	bucketSec:  10,
-	windowSec:  300,
-}
-
 type cacheEntry struct {
 	values    map[string]any
 	expiresAt time.Time
@@ -105,6 +86,16 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 	}
 }
 
+func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
+	if p == nil {
+		return
+	}
+	cacheKey := tenantID + "|" + subjectID + "|" + eventType
+	p.cacheMu.Lock()
+	delete(p.cache, cacheKey)
+	p.cacheMu.Unlock()
+}
+
 func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) (map[string]any, error) {
 	if p.runner == nil {
 		return nil, errors.New("redis script runner not configured")
@@ -126,17 +117,14 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		}
 	}
 
-	q, ok := eventWindowQueries[eventType]
-	if !ok {
-		q = defaultWindowQuery
-	}
-	redisKey := fmt.Sprintf("risk:win:%s:%s:%s", req.TenantID, req.SubjectID, q.featureKey)
+	spec := feature.LookupWindowSpec(eventType)
+	redisKey := feature.WindowKey(req.TenantID, req.SubjectID, spec.FeatureKey)
 
 	fetchCtx, cancel := context.WithTimeout(ctx, p.sourceTimeout)
 	defer cancel()
 
 	start := p.nowFunc()
-	val, err := p.runner.EvalInt(fetchCtx, feature.RedisBucketedHashIncrLua, []string{redisKey}, now.Unix(), q.bucketSec, q.windowSec, 0)
+	val, err := p.runner.EvalInt(fetchCtx, feature.RedisBucketedHashIncrLua, []string{redisKey}, now.Unix(), spec.BucketSec, spec.WindowSec, 0)
 	elapsed := p.nowFunc().Sub(start)
 	if elapsed < 0 {
 		elapsed = 0
@@ -152,7 +140,7 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 
 	p.hitCount.Add(1)
 	fetched := map[string]any{
-		q.featureKey: val,
+		spec.FeatureKey: val,
 	}
 	if p.cacheTTL > 0 {
 		p.cacheMu.Lock()
