@@ -1351,3 +1351,243 @@ func TestE2E_AdminPolicyRoutingAndRollback(t *testing.T) {
 		}
 	}
 }
+
+type statefulRESPServer struct {
+	ln       net.Listener
+	mu       sync.Mutex
+	counters map[string]int64
+	incrs    []int64
+	wg       sync.WaitGroup
+}
+
+func startStatefulRESPServer(t *testing.T) *statefulRESPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stateful redis: %v", err)
+	}
+	s := &statefulRESPServer{
+		ln:       ln,
+		counters: make(map[string]int64),
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.wg.Add(1)
+			go func(c net.Conn) {
+				defer s.wg.Done()
+				defer c.Close()
+				s.serveConn(c)
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.wg.Wait()
+	})
+	return s
+}
+
+func (s *statefulRESPServer) Addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *statefulRESPServer) serveConn(c net.Conn) {
+	r := bufio.NewReader(c)
+	w := bufio.NewWriter(c)
+	for {
+		args, err := readRESPCommand(r)
+		if err != nil || len(args) == 0 {
+			return
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "PING":
+			_, _ = w.WriteString("+PONG\r\n")
+		case "EVAL":
+			var val int64
+			if len(args) >= 8 {
+				key := args[3]
+				incr, _ := strconv.ParseInt(args[7], 10, 64)
+				s.mu.Lock()
+				if incr > 0 {
+					s.counters[key] += incr
+					s.incrs = append(s.incrs, incr)
+				}
+				val = s.counters[key]
+				s.mu.Unlock()
+			}
+			_, _ = fmt.Fprintf(w, ":%d\r\n", val)
+		default:
+			_, _ = w.WriteString("-ERR unsupported command\r\n")
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func (s *statefulRESPServer) recordedIncrs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int64, len(s.incrs))
+	copy(out, s.incrs)
+	return out
+}
+
+type ingestResp struct {
+	EventID      string `json:"eventId"`
+	FeatureKey   string `json:"featureKey"`
+	WindowSec    int    `json:"windowSec"`
+	CurrentCount int64  `json:"currentCount"`
+	Duplicate    bool   `json:"duplicate"`
+}
+
+func postIngest(t *testing.T, baseURL string, body map[string]any) (int, []byte, ingestResp) {
+	t.Helper()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal ingest request: %v", err)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(baseURL+"/v1/events/ingest", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /v1/events/ingest: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read ingest body: %v", err)
+	}
+	var parsed ingestResp
+	if resp.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("decode ingest json (%s): %v", string(raw), err)
+		}
+	}
+	return resp.StatusCode, raw, parsed
+}
+
+func TestE2E_EventIngestClosedLoopAndRedis(t *testing.T) {
+	t.Run("standalone_memory_window", func(t *testing.T) {
+		srv := startRiskService(t)
+
+		evalReq := func(reqID string) evaluateResp {
+			t.Helper()
+			status, raw, view := postEvaluate(t, srv.base, map[string]any{
+				"requestId":   reqID,
+				"subjectType": "agent",
+				"subjectId":   "agent_ingest_1",
+				"tenantId":    "t_ingest",
+				"action":      "agent.tool_call",
+				"eventType":   "agent.tool_call",
+				"sid":         "sid-ingest-1",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"agent_sensitive_tool": true,
+					"dpop_bound":           true,
+				},
+			})
+			if status != http.StatusOK {
+				t.Fatalf("POST /v1/risk/evaluate expected 200, got %d: %s", status, string(raw))
+			}
+			return view
+		}
+
+		before := evalReq("req-ing-before")
+		if before.Effect != "PASS" {
+			t.Fatalf("expected PASS before ingest, got %+v", before)
+		}
+
+		ev := map[string]any{
+			"eventId":   "ev_1",
+			"tenantId":  "t_ingest",
+			"subjectId": "agent_ingest_1",
+			"eventType": "agent.tool_call",
+			"delta":     25,
+		}
+		code, raw, res1 := postIngest(t, srv.base, ev)
+		if code != http.StatusOK || res1.CurrentCount != 25 || res1.Duplicate {
+			t.Fatalf("expected 200 currentCount=25 duplicate=false, got code=%d res=%+v raw=%s", code, res1, string(raw))
+		}
+
+		code, raw, res2 := postIngest(t, srv.base, ev)
+		if code != http.StatusOK || res2.CurrentCount != 25 || !res2.Duplicate {
+			t.Fatalf("expected 200 currentCount=25 duplicate=true, got code=%d res=%+v raw=%s", code, res2, string(raw))
+		}
+
+		after := evalReq("req-ing-after")
+		if after.Effect != "CHALLENGE" || after.ReasonCategory != "DEVICE_RISK" {
+			t.Fatalf("expected CHALLENGE/DEVICE_RISK after ingest, got %+v", after)
+		}
+
+		metrics := getMetrics(t, srv.base)
+		for _, want := range []string{
+			`risk_event_ingest_total{outcome="accepted"} 1`,
+			`risk_event_ingest_total{outcome="duplicate"} 1`,
+			`risk_event_ingest_duration_seconds_count 1`,
+		} {
+			if !strings.Contains(metrics, want) {
+				t.Fatalf("expected /metrics to contain %q, got:\n%s", want, metrics)
+			}
+		}
+	})
+
+	t.Run("redis_tcp_with_l1_invalidation", func(t *testing.T) {
+		redisSrv := startStatefulRESPServer(t)
+		srv := startRiskService(t, "-redis-addr="+redisSrv.Addr())
+
+		evalReq := func(reqID string) evaluateResp {
+			t.Helper()
+			status, raw, view := postEvaluate(t, srv.base, map[string]any{
+				"requestId":   reqID,
+				"subjectType": "agent",
+				"subjectId":   "agent_redis_1",
+				"tenantId":    "t_redis_ing",
+				"action":      "agent.tool_call",
+				"eventType":   "agent.tool_call",
+				"sid":         "sid-redis-ing-1",
+				"payload":     map[string]any{},
+				"features": map[string]any{
+					"agent_sensitive_tool": true,
+					"dpop_bound":           true,
+				},
+			})
+			if status != http.StatusOK {
+				t.Fatalf("POST /v1/risk/evaluate expected 200, got %d: %s", status, string(raw))
+			}
+			return view
+		}
+
+		before := evalReq("req-redis-ing-before")
+		if before.Effect != "PASS" {
+			t.Fatalf("expected PASS before Redis ingest, got %+v", before)
+		}
+
+		code, raw, res := postIngest(t, srv.base, map[string]any{
+			"eventId":   "ev_redis_1",
+			"tenantId":  "t_redis_ing",
+			"subjectId": "agent_redis_1",
+			"eventType": "agent.tool_call",
+			"delta":     25,
+		})
+		if code != http.StatusOK || res.CurrentCount != 25 || res.Duplicate {
+			t.Fatalf("expected 200 currentCount=25 duplicate=false, got code=%d res=%+v raw=%s", code, res, string(raw))
+		}
+
+		incrs := redisSrv.recordedIncrs()
+		if len(incrs) != 1 || incrs[0] != 25 {
+			t.Fatalf("expected Redis to receive single incr=25, got %v", incrs)
+		}
+
+		after := evalReq("req-redis-ing-after")
+		if after.Effect != "CHALLENGE" || after.ReasonCategory != "DEVICE_RISK" {
+			t.Fatalf("expected immediate CHALLENGE/DEVICE_RISK after L1 cache invalidation, got %+v", after)
+		}
+	})
+}

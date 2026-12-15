@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chinwe/risk-platform/internal/degrade"
+	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/service"
 )
 
@@ -340,5 +341,89 @@ func TestFeatureProviderDegradeFeedbackD1AndD2(t *testing.T) {
 	metrics := fp.PrometheusMetrics()
 	if !strings.Contains(metrics, `risk_feature_fetch_total{source="redis",outcome="error"} 3`) {
 		t.Fatalf("expected 3 errors in metrics:\n%s", metrics)
+	}
+}
+
+func TestWindowBackendIncrementInvalidateAndDegradeIsolation(t *testing.T) {
+	srv := startMockRESPServer(t, "s3cr3t", 0)
+	defer srv.Close()
+
+	client := NewRESPClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
+	now := time.Unix(1700000000, 0)
+	sm := degrade.NewStateMachine(degrade.StandardPolicy())
+	fp := NewFeatureProvider(Config{
+		Runner:        client,
+		Degrade:       sm,
+		SourceTimeout: 200 * time.Millisecond,
+		CacheTTL:      30 * time.Second,
+		NowFunc:       func() time.Time { return now },
+	})
+
+	req := service.DecideRequest{
+		TenantID:  "t_A",
+		SubjectID: "u_ing",
+		EventType: "agent.tool_call",
+	}
+	got1, err := fp.Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("initial fetch failed: %v", err)
+	}
+	if got1["agent_tool_call_cnt_1m"] != int64(0) {
+		t.Fatalf("expected initial count 0, got %#v", got1["agent_tool_call_cnt_1m"])
+	}
+
+	// Simulate Redis returning incremented value on next EVAL and execute WindowBackend.Increment over TCP RESP2.
+	srv.evalVal.Store(25)
+	backend := NewWindowBackend(client)
+	spec := feature.LookupWindowSpec("agent.tool_call")
+	key := feature.WindowKey("t_A", "u_ing", spec.FeatureKey)
+	count, err := backend.Increment(context.Background(), key, spec, now.Unix(), 25)
+	if err != nil {
+		t.Fatalf("window backend increment failed: %v", err)
+	}
+	if count != 25 {
+		t.Fatalf("expected count=25, got %d", count)
+	}
+	srv.mu.Lock()
+	lastKey := srv.lastKey
+	lastArgs := append([]string(nil), srv.lastArgs...)
+	srv.mu.Unlock()
+	if lastKey != "risk:win:t_A:u_ing:agent_tool_call_cnt_1m" {
+		t.Fatalf("unexpected redis key %q", lastKey)
+	}
+	if len(lastArgs) != 4 || lastArgs[3] != "25" {
+		t.Fatalf("expected incr=25 in EVAL args, got %v", lastArgs)
+	}
+
+	// Without invalidation, L1 cache still serves 0; after Invalidate, Fetch hits Redis immediately.
+	gotCached, err := fp.Fetch(context.Background(), req)
+	if err != nil || gotCached["agent_tool_call_cnt_1m"] != int64(0) {
+		t.Fatalf("expected stale L1 cache 0 before invalidate, got %#v err=%v", gotCached, err)
+	}
+	fp.Invalidate("t_A", "u_ing", "agent.tool_call")
+	gotFresh, err := fp.Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("fetch after invalidate failed: %v", err)
+	}
+	if gotFresh["agent_tool_call_cnt_1m"] != int64(25) {
+		t.Fatalf("expected fresh value 25 after invalidate, got %#v", gotFresh["agent_tool_call_cnt_1m"])
+	}
+
+	// Write-path failures must never transition degrade.StateMachine out of NORMAL.
+	failingRunner := &scriptedRunner{
+		results: []error{
+			errors.New("write timeout"),
+			errors.New("write timeout"),
+			errors.New("write timeout"),
+		},
+	}
+	failingBackend := NewWindowBackend(failingRunner)
+	for i := 0; i < 3; i++ {
+		if _, err := failingBackend.Increment(context.Background(), key, spec, now.Unix(), 1); err == nil {
+			t.Fatalf("expected write error on attempt %d", i+1)
+		}
+	}
+	if sm.State() != degrade.StateNormal {
+		t.Fatalf("write-path failures must not degrade read StateMachine, got %s", sm.State())
 	}
 }

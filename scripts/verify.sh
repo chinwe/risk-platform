@@ -251,6 +251,55 @@ assert "feature_fallback_challenge" in d["obligations"], f"missing obligation: {
 assert d["challenge"]["type"] == "mfa" and d["challenge"]["method"] == "default", f"unexpected challenge: {d}"
 PY
 
+INGEST_BEFORE_OUT="${EVIDENCE_DIR}/last_evaluate_ingest_before.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-ing-before","subjectType":"agent","subjectId":"u_ing_verify","tenantId":"t_A","action":"agent.tool_call","eventType":"agent.tool_call","sid":"sid-verify-ing","features":{"agent_sensitive_tool":true,"dpop_bound":true}}' \
+  > "$INGEST_BEFORE_OUT"
+
+run_gate "live_http_surface" python3 - "$INGEST_BEFORE_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "PASS", f"expected PASS before event ingest, got {d}"
+PY
+
+INGEST_1_OUT="${EVIDENCE_DIR}/last_ingest_1.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/events/ingest" \
+  -H 'Content-Type: application/json' \
+  -d '{"eventId":"verify-ing-ev-1","tenantId":"t_A","subjectId":"u_ing_verify","eventType":"agent.tool_call","delta":25}' \
+  > "$INGEST_1_OUT"
+
+run_gate "live_http_surface" python3 - "$INGEST_1_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["currentCount"] == 25 and d["duplicate"] is False, f"unexpected first ingest result: {d}"
+assert d["featureKey"] == "agent_tool_call_cnt_1m" and d["windowSec"] == 60, f"unexpected window metadata: {d}"
+PY
+
+INGEST_DUP_OUT="${EVIDENCE_DIR}/last_ingest_dup.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/events/ingest" \
+  -H 'Content-Type: application/json' \
+  -d '{"eventId":"verify-ing-ev-1","tenantId":"t_A","subjectId":"u_ing_verify","eventType":"agent.tool_call","delta":25}' \
+  > "$INGEST_DUP_OUT"
+
+run_gate "live_http_surface" python3 - "$INGEST_DUP_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["currentCount"] == 25 and d["duplicate"] is True, f"unexpected duplicate ingest result: {d}"
+PY
+
+INGEST_AFTER_OUT="${EVIDENCE_DIR}/last_evaluate_ingest_after.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"verify-ing-after","subjectType":"agent","subjectId":"u_ing_verify","tenantId":"t_A","action":"agent.tool_call","eventType":"agent.tool_call","sid":"sid-verify-ing","features":{"agent_sensitive_tool":true,"dpop_bound":true}}' \
+  > "$INGEST_AFTER_OUT"
+
+run_gate "live_http_surface" python3 - "$INGEST_AFTER_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "CHALLENGE" and d["reasonCategory"] == "DEVICE_RISK", f"expected CHALLENGE/DEVICE_RISK after ingest, got {d}"
+PY
+
 SSF_SET="$(python3 - <<'PY'
 import base64, hashlib, hmac, json, time
 def b64u(b):
@@ -334,6 +383,9 @@ grep -q 'risk_policy_reload_total{outcome="success"} 1' "${EVIDENCE_DIR}/last_me
 grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_evaluate_duration_seconds_bucket{le="+Inf"}' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_event_ingest_total{outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_event_ingest_total{outcome="duplicate"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_event_ingest_duration_seconds_count 1' "${EVIDENCE_DIR}/last_metrics.txt"
 run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_metrics.txt" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()

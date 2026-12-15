@@ -257,13 +257,21 @@ sequenceDiagram
 
 - **纯标准库 RESP2 客户端（`resp.go`）**：原生实现 RESP2 TCP 协议（支持 `AUTH`、`PING`、`EVAL`），避免引入重型第三方依赖，建连默认超时 `500ms`。
 - **10s 分桶 Hash Lua（`internal/feature/sliding_window.go`）**：执行 `RedisBucketedHashIncrLua` 聚合滑动窗口计数并惰性清理过期桶，避免突发流量下 ZSET 内存膨胀（同包预置 `RedisHLLWindowAddLua` 用于 1 分钟 HLL 基数统计）。
-- **事件到特征查询映射（`provider.go`）**：
+- **统一窗口注册表（`internal/feature/window_registry.go`）**：读写路径共享 `feature.LookupWindowSpec` 与 `feature.WindowKey`（`risk:win:{tenant}:{subject}:{featureKey}`）：
   - `auth.login` -> `login_fail_cnt_uid`（`bucket=10s, window=300s`）
-  - `sms.send` -> `sms_send_cnt_phone`（`bucket=10s, window=3600s`）
+  - `sms.send` / `auth.sms_send` -> `sms_send_cnt_phone`（`bucket=10s, window=3600s`）
   - `video.play` -> `ticket_issue_cnt_uid`（`bucket=10s, window=3600s`）
   - `agent.tool_call` -> `agent_tool_call_cnt_1m`（`bucket=10s, window=60s`）
   - 其他事件默认 -> `deny_cnt_uid`（`bucket=10s, window=300s`）
 - **L1 缓存与健康反馈**：单源超时默认 `15ms`，本地 L1 缓存默认 `CacheTTL = 2s`（按 `tenantId|subjectId|eventType` 缓存）；内部维护 32 样本环形健康窗口（`HealthWindow = 32`），每次远程拉取后实时计算错误率与 P99 延迟并回调 `degrade.StateMachine.OnSignal`。
+
+### 实时事件摄入与滑动窗口写路径（`internal/feature/ingest.go`, `internal/adapter/redis/ingestor.go`）
+
+- **读写闭环与双后端支持**：`POST /v1/events/ingest` 通过 `feature.Ingestor` 实时累加 10s 分桶滑动窗口计数，补齐在线评估（`R-02`、`R-08` 等）的实时事件写路径：
+  - **Redis 模式（`-redis-addr`）**：`redis.WindowBackend` 执行 `RedisBucketedHashIncrLua`（`incr=delta`），写成功后立即调用 `redis.FeatureProvider.Invalidate(tenantID, subjectID, eventType)` 清除对应 L1 缓存条目，确保紧随其后的 `POST /v1/risk/evaluate` 立即可见最新计数。
+  - **单机内存模式（未配置 `-redis-addr`）**：`feature.MemoryWindowStore` 实现与 Lua 完全一致的 10s 分桶与过期淘汰语义，配合 `service.WindowFeatureProvider` 仅在计数 `> 0` 时注入特征（并允许请求显式 `features` 覆盖，保持 `FallbackPolicy` 100% 兼容）。
+- **校验与幂等去重**：`ValidateIngestEvent` 强制校验必填字段、拒绝 `tenantId`/`subjectId` 中的 `:` 与空白字符（防止 Redis 键分隔符注入），默认 `delta=1` 并限定 `[1, 1000]`；`Ingestor` 维护有界 TTL 幂等表（默认 `10m` / `10000` 键，超限时优先淘汰过期项再淘汰最旧项），后端写入失败不入幂等表以便安全重试。
+- **有界背压与故障隔离**：通过非阻塞信号量（`-ingest-max-inflight`，默认 `64`）与写超时（默认 `50ms`）控制并发写入，饱和时立即返回 `429 Too Many Requests` 与 `Retry-After: 1`；`redis.WindowBackend` 与读路径 `degrade.StateMachine` 彻底解耦，写路径错误仅返回 `503` 而不会误触发主决策链路降级。
 
 ### 异步 JSONL 审计存储（`internal/adapter/audit/jsonl_store.go`）
 
@@ -323,6 +331,7 @@ sequenceDiagram
 |---|---|---|---|
 | `POST /v1/risk/evaluate` | 在线风险决策 | `200 OK` | 返回严格白名单 `DecisionView`（含 `decisionId`, `effect`, `reasonCategory`, `ttlSec`, `challenge`, `obligations`, `degraded`, `evaluatedAt`） |
 | `POST /v1/risk/replay` | 单笔决策即时回放 | `200 OK` | 传 `{"decisionId":"..."}`；未找到返回 `404` |
+| `POST /v1/events/ingest` | 实时事件摄入（滑动窗口计数写入） | `200 OK` | 幂等去重、键注入校验（`400`）、有界背压（`429` + `Retry-After: 1`）、后端不可用（`503`） |
 | `POST /v1/signals/ssf` | OpenID SSF/CAEP 信号推送接收 | `202 Accepted` | 须 `Content-Type: application/secevent+jwt`；未启用返回 `501`，校验失败返回 `400` |
 | `GET /healthz` | 存活探针 | `200 OK` | 返回 `{"status":"ok"}` |
 | `GET /readyz` | 就绪探针 | `200 OK` / `503` | 优雅停机阶段置为 `not_ready` 返回 `503` |
@@ -359,6 +368,7 @@ sequenceDiagram
 | `-ssf-audience` | — | `https://risk-service.local/v1/signals/ssf` | 期望 SSF SET Audience |
 | `-redis-addr` | `REDIS_ADDR` | `""` | Redis TCP 地址（非空即启用 Redis 特征适配层） |
 | `-redis-password` | `REDIS_PASSWORD` | `""` | Redis `AUTH` 密码 |
+| `-ingest-max-inflight` | `INGEST_MAX_INFLIGHT` | `64` | 事件摄入最大并发在途写入数（必须 `> 0`，满载返回 `429`） |
 | `-audit-jsonl` | `AUDIT_JSONL` | `""` | 异步 JSONL 决策审计落盘路径 |
 
 #### `cmd/risk-replay`
@@ -400,6 +410,8 @@ sequenceDiagram
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
 | `risk_evaluate_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/server/http.go` (`internal/metrics/histogram.go`) |
 | `risk_feature_fetch_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/adapter/redis/provider.go` (`internal/metrics/histogram.go`) |
+| `risk_event_ingest_total` | Counter | `outcome` (`accepted`/`duplicate`/`invalid`/`saturated`/`error`) | `internal/feature/ingest.go` |
+| `risk_event_ingest_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/feature/ingest.go` (`internal/metrics/histogram.go`) |
 
 ### 性能基准回归门禁（`make bench` / `scripts/bench_gate.sh`）
 
@@ -407,7 +419,7 @@ sequenceDiagram
 
 ### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
 
-`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 9 大端到端场景：
+`make e2e`（`go test -race -v ./test/e2e/...`）在 `TestMain` 中将三大真实二进制一次性编译至仓库内 `.verify/e2e_bin`（退出自动清理），通过真实回环 TCP 与子进程信号覆盖 10 大端到端场景：
 
 | 测试用例 | 验证范围 |
 |---|---|
@@ -420,6 +432,7 @@ sequenceDiagram
 | `TestE2E_AuthzProbeCLIDemo` | 真实 `authz-probe --demo` 二进制退出码 `1` 并输出 `VULNERABLE` 与 `EXISTENCE_LEAK` 缺陷报告 |
 | `TestE2E_PostLoginDefenseAndFallbackSemantics` | 登录后纵深规则 `R-05`~`R-08` 实时评估 + `FallbackDefault`（`dbsc_bound` 缺省注入）与 `FallbackChallenge`（`login_fail_accounts_ip24` 缺失升级挑战） |
 | `TestE2E_AdminPolicyRoutingAndRollback` | 数据面 `/admin/*` 返回 `404` 隔离、控制面无 Token `401`、Bearer 鉴权在线切换 `canary 100%` 即时生效、幂等 `rollback` 瞬时恢复 `primary_only` 与 `risk_admin_routing_change_total` 指标 |
+| `TestE2E_EventIngestClosedLoopAndRedis` | 单机内存模式与有状态 Redis TCP 模式下 `POST /v1/events/ingest` 幂等累加、L1 缓存即时失效、读后写触发 `R-08` 从 `PASS` 翻转为 `CHALLENGE`（`DEVICE_RISK`）及 `/metrics` 计数与直方图断言 |
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 

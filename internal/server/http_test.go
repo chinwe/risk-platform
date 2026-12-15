@@ -2,16 +2,20 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
+	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/model"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -458,5 +462,180 @@ func TestHTTPPolicyShadowMetricsAndWhitelist(t *testing.T) {
 		if !strings.Contains(metrics, want) {
 			t.Fatalf("expected %q in /metrics:\n%s", want, metrics)
 		}
+	}
+}
+
+type stubBlockingBackend struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *stubBlockingBackend) Increment(ctx context.Context, _ string, _ feature.WindowSpec, _ int64, delta int64) (int64, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return delta, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+type stubFailingBackend struct{}
+
+func (stubFailingBackend) Increment(_ context.Context, _ string, _ feature.WindowSpec, _ int64, _ int64) (int64, error) {
+	return 0, errors.New("backend down")
+}
+
+func TestHTTPEventIngestEndpoint(t *testing.T) {
+	// 501 when ingestor is not configured.
+	unconfigured := newTestServer(t)
+	defer unconfigured.Close()
+
+	resp501, err := http.Post(unconfigured.URL+"/v1/events/ingest", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST unconfigured /v1/events/ingest: %v", err)
+	}
+	resp501.Body.Close()
+	if resp501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("unconfigured ingest status: got %d, want 501", resp501.StatusCode)
+	}
+
+	// 200, duplicate idempotency, 400, and /metrics.
+	srv := newTestHTTPServer(t)
+	memWin := feature.NewMemoryWindowStore()
+	srv.SetEventIngestor(feature.NewIngestor(feature.IngestorConfig{Backend: memWin}))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	respBadJSON, err := http.Post(ts.URL+"/v1/events/ingest", "application/json", strings.NewReader(`{bad`))
+	if err != nil {
+		t.Fatalf("POST bad json: %v", err)
+	}
+	respBadJSON.Body.Close()
+	if respBadJSON.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad json status: got %d, want 400", respBadJSON.StatusCode)
+	}
+
+	respInvalid, err := http.Post(ts.URL+"/v1/events/ingest", "application/json", strings.NewReader(`{"eventId":"e1","tenantId":"t:bad","subjectId":"u1","eventType":"auth.login"}`))
+	if err != nil {
+		t.Fatalf("POST invalid event: %v", err)
+	}
+	respInvalid.Body.Close()
+	if respInvalid.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid event status: got %d, want 400", respInvalid.StatusCode)
+	}
+
+	validBody := `{"eventId":"ev_http_1","tenantId":"t_A","subjectId":"u_1","eventType":"agent.tool_call","delta":25}`
+	respOK, err := http.Post(ts.URL+"/v1/events/ingest", "application/json", strings.NewReader(validBody))
+	if err != nil {
+		t.Fatalf("POST valid event: %v", err)
+	}
+	defer respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("valid event status: got %d, want 200", respOK.StatusCode)
+	}
+	var res1 feature.IngestResult
+	if err := json.NewDecoder(respOK.Body).Decode(&res1); err != nil {
+		t.Fatalf("decode ingest result: %v", err)
+	}
+	if res1.CurrentCount != 25 || res1.Duplicate || res1.FeatureKey != "agent_tool_call_cnt_1m" || res1.WindowSec != 60 {
+		t.Fatalf("unexpected ingest result: %+v", res1)
+	}
+
+	respDup, err := http.Post(ts.URL+"/v1/events/ingest", "application/json", strings.NewReader(validBody))
+	if err != nil {
+		t.Fatalf("POST duplicate event: %v", err)
+	}
+	defer respDup.Body.Close()
+	if respDup.StatusCode != http.StatusOK {
+		t.Fatalf("duplicate event status: got %d, want 200", respDup.StatusCode)
+	}
+	var res2 feature.IngestResult
+	if err := json.NewDecoder(respDup.Body).Decode(&res2); err != nil {
+		t.Fatalf("decode duplicate result: %v", err)
+	}
+	if !res2.Duplicate || res2.CurrentCount != 25 {
+		t.Fatalf("unexpected duplicate result: %+v", res2)
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	var mBuf bytes.Buffer
+	_, _ = mBuf.ReadFrom(mResp.Body)
+	metricsText := mBuf.String()
+	for _, want := range []string{
+		`risk_event_ingest_total{outcome="accepted"} 1`,
+		`risk_event_ingest_total{outcome="duplicate"} 1`,
+		`risk_event_ingest_total{outcome="invalid"} 1`,
+		`risk_event_ingest_duration_seconds_count 1`,
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Fatalf("expected %q in /metrics:\n%s", want, metricsText)
+		}
+	}
+
+	// 429 with Retry-After: 1 on saturation.
+	blockBackend := &stubBlockingBackend{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	satSrv := newTestHTTPServer(t)
+	satSrv.SetEventIngestor(feature.NewIngestor(feature.IngestorConfig{
+		Backend:      blockBackend,
+		MaxInFlight:  1,
+		WriteTimeout: 2 * time.Second,
+	}))
+	satTS := httptest.NewServer(satSrv.Handler())
+	defer satTS.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r, err := http.Post(satTS.URL+"/v1/events/ingest", "application/json",
+			strings.NewReader(`{"eventId":"ev_slow","tenantId":"t_A","subjectId":"u_1","eventType":"auth.login"}`))
+		if err == nil {
+			r.Body.Close()
+		}
+	}()
+	<-blockBackend.started
+
+	resp429, err := http.Post(satTS.URL+"/v1/events/ingest", "application/json",
+		strings.NewReader(`{"eventId":"ev_fast","tenantId":"t_A","subjectId":"u_1","eventType":"auth.login"}`))
+	if err != nil {
+		t.Fatalf("POST saturated: %v", err)
+	}
+	resp429.Body.Close()
+	if resp429.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("saturated status: got %d, want 429", resp429.StatusCode)
+	}
+	if got := resp429.Header.Get("Retry-After"); got != "1" {
+		t.Fatalf("expected Retry-After: 1, got %q", got)
+	}
+	close(blockBackend.release)
+	wg.Wait()
+
+	// 503 on backend failure.
+	failSrv := newTestHTTPServer(t)
+	failSrv.SetEventIngestor(feature.NewIngestor(feature.IngestorConfig{
+		Backend: stubFailingBackend{},
+	}))
+	failTS := httptest.NewServer(failSrv.Handler())
+	defer failTS.Close()
+
+	resp503, err := http.Post(failTS.URL+"/v1/events/ingest", "application/json",
+		strings.NewReader(`{"eventId":"ev_fail","tenantId":"t_A","subjectId":"u_1","eventType":"auth.login"}`))
+	if err != nil {
+		t.Fatalf("POST failing backend: %v", err)
+	}
+	resp503.Body.Close()
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("failing backend status: got %d, want 503", resp503.StatusCode)
 	}
 }

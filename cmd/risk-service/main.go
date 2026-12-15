@@ -17,6 +17,7 @@ import (
 	redisadapter "github.com/chinwe/risk-platform/internal/adapter/redis"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
+	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/server"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -65,6 +66,7 @@ func main() {
 	ssfAudience := flag.String("ssf-audience", "https://risk-service.local/v1/signals/ssf", "Expected SSF SET audience")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
+	ingestMaxInFlight := flag.Int("ingest-max-inflight", 64, "Max concurrent in-flight event ingest writes (falls back to INGEST_MAX_INFLIGHT)")
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
 	flag.Parse()
 
@@ -80,6 +82,22 @@ func main() {
 	resolvedAdminToken := resolveFlagOrEnv(*adminToken, "ADMIN_TOKEN")
 	if resolvedAdminAddr != "" && resolvedAdminToken == "" {
 		logger.Error("admin-addr requires non-empty admin-token")
+		os.Exit(1)
+	}
+
+	maxInFlight := *ingestMaxInFlight
+	if !explicitFlags["ingest-max-inflight"] {
+		if envVal := resolveFlagOrEnv("", "INGEST_MAX_INFLIGHT"); envVal != "" {
+			parsed, err := strconv.Atoi(envVal)
+			if err != nil {
+				logger.Error("invalid INGEST_MAX_INFLIGHT", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			maxInFlight = parsed
+		}
+	}
+	if maxInFlight <= 0 {
+		logger.Error("ingest-max-inflight must be positive", "value", maxInFlight)
 		os.Exit(1)
 	}
 
@@ -172,8 +190,9 @@ func main() {
 	eng := engine.NewRuleEngine(ruleSet, sandbox, nil)
 	sm := degrade.NewStateMachine(degrade.StandardPolicy())
 
-	var fp service.FeatureProvider = service.StaticFeatureProvider{}
+	var fp service.FeatureProvider
 	var redisFP *redisadapter.FeatureProvider
+	var ingestor *feature.Ingestor
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
@@ -182,7 +201,19 @@ func main() {
 			Degrade: sm,
 		})
 		fp = redisFP
+		ingestor = feature.NewIngestor(feature.IngestorConfig{
+			Backend:     redisadapter.NewWindowBackend(client),
+			Invalidator: redisFP,
+			MaxInFlight: maxInFlight,
+		})
 		logger.Info("redis feature provider enabled", "addr", rAddr)
+	} else {
+		memWin := feature.NewMemoryWindowStore()
+		fp = service.NewWindowFeatureProvider(memWin, nil)
+		ingestor = feature.NewIngestor(feature.IngestorConfig{
+			Backend:     memWin,
+			MaxInFlight: maxInFlight,
+		})
 	}
 
 	var store service.DecisionStore = service.NewMemoryDecisionStore()
@@ -210,6 +241,7 @@ func main() {
 	}
 
 	srv := server.NewHTTPServer(svc)
+	srv.SetEventIngestor(ingestor)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
 	}
