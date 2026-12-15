@@ -25,6 +25,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
+	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/server"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -157,6 +158,9 @@ func main() {
 	dbscChallengeTTL := flag.Duration("dbsc-challenge-ttl", 2*time.Minute, "TTL for DBSC single-use challenges (falls back to DBSC_CHALLENGE_TTL)")
 	agentMaxDelegationDepth := flag.Int("agent-max-delegation-depth", 3, "Max allowed AI Agent OBO delegation chain depth (falls back to AGENT_MAX_DELEGATION_DEPTH)")
 	agentHITLTTL := flag.Duration("agent-hitl-ttl", 5*time.Minute, "TTL for AI Agent HITL approval tickets (falls back to AGENT_HITL_TTL)")
+	regOTPPepper := flag.String("reg-otp-pepper", "", "HMAC-SHA256 pepper for zero-plaintext registration OTPs (falls back to REG_OTP_PEPPER)")
+	regStageTTL := flag.Duration("reg-stage-ttl", 10*time.Minute, "TTL for Email->SMS registration stage tokens (falls back to REG_STAGE_TTL)")
+	regOTPTTL := flag.Duration("reg-otp-ttl", 5*time.Minute, "TTL for registration OTP codes (falls back to REG_OTP_TTL)")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
@@ -314,6 +318,43 @@ func main() {
 		os.Exit(1)
 	}
 
+	resolvedRegOTPPepper := resolveFlagOrEnv(*regOTPPepper, "REG_OTP_PEPPER")
+	if resolvedRegOTPPepper == "" {
+		resolvedRegOTPPepper = "dev-reg-otp-pepper"
+	}
+
+	resolvedRegStageTTL := *regStageTTL
+	if !explicitFlags["reg-stage-ttl"] {
+		if envVal := resolveFlagOrEnv("", "REG_STAGE_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid REG_STAGE_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedRegStageTTL = parsed
+		}
+	}
+	if resolvedRegStageTTL <= 0 {
+		logger.Error("reg-stage-ttl must be positive", "value", resolvedRegStageTTL)
+		os.Exit(1)
+	}
+
+	resolvedRegOTPTTL := *regOTPTTL
+	if !explicitFlags["reg-otp-ttl"] {
+		if envVal := resolveFlagOrEnv("", "REG_OTP_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid REG_OTP_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedRegOTPTTL = parsed
+		}
+	}
+	if resolvedRegOTPTTL <= 0 {
+		logger.Error("reg-otp-ttl must be positive", "value", resolvedRegOTPTTL)
+		os.Exit(1)
+	}
+
 	maxInFlight := *ingestMaxInFlight
 	if !explicitFlags["ingest-max-inflight"] {
 		if envVal := resolveFlagOrEnv("", "INGEST_MAX_INFLIGHT"); envVal != "" {
@@ -429,6 +470,8 @@ func main() {
 	var dbscInvalidator dbsc.CacheInvalidator
 	var agentApprovalStore agentgov.ApprovalStore
 	var agentGov *agentgov.Governor
+	var regFunnelStore regfunnel.Store
+	var regFunnelMgr *regfunnel.Manager
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
@@ -448,6 +491,14 @@ func main() {
 			ApprovalTTL: resolvedAgentHITLTTL,
 		})
 		redisFP.SetAgentGovernor(agentGov)
+		regFunnelStore = redisadapter.NewRegFunnelStore(client)
+		regFunnelMgr = regfunnel.NewManager(regfunnel.Config{
+			Store:    regFunnelStore,
+			Pepper:   resolvedRegOTPPepper,
+			OTPTTL:   resolvedRegOTPTTL,
+			StageTTL: resolvedRegStageTTL,
+		})
+		redisFP.SetRegFunnel(regFunnelMgr)
 		fp = redisFP
 		ssfInvalidator = redisFP
 		dbscInvalidator = redisFP
@@ -474,6 +525,14 @@ func main() {
 		winFP.SetSSFSignalStore(ssfSignals)
 		winFP.SetDBSCStore(dbscStore)
 		winFP.SetAgentGovernor(agentGov)
+		regFunnelStore = regfunnel.NewMemoryStore()
+		regFunnelMgr = regfunnel.NewManager(regfunnel.Config{
+			Store:    regFunnelStore,
+			Pepper:   resolvedRegOTPPepper,
+			OTPTTL:   resolvedRegOTPTTL,
+			StageTTL: resolvedRegStageTTL,
+		})
+		winFP.SetRegFunnel(regFunnelMgr)
 		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
@@ -525,6 +584,7 @@ func main() {
 	srv.SetEventIngestor(ingestor)
 	srv.SetDBSCVerifier(dbscVerifier)
 	srv.SetAgentGovernor(agentGov)
+	srv.SetRegFunnel(regFunnelMgr)
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)

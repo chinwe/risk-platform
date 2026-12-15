@@ -2632,3 +2632,246 @@ func TestE2E_AgentDelegationChainAndHITLApprovalClosedLoop(t *testing.T) {
 		}
 	}
 }
+
+func TestE2E_RegistrationFunnelOTPAndCaptchaExemptionClosedLoop(t *testing.T) {
+	srv := startRiskService(t)
+	defer srv.terminateAndWait(t)
+
+	postJSON := func(path string, body any) (int, []byte) {
+		t.Helper()
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", path, err)
+		}
+		resp, err := http.Post(srv.base+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	evalReg := func(reqID, eventType string, payload, features map[string]any) evaluateResp {
+		t.Helper()
+		code, raw := postJSON("/v1/risk/evaluate", map[string]any{
+			"requestId":   reqID,
+			"subjectType": "user",
+			"subjectId":   "reg_alice",
+			"tenantId":    "t_A",
+			"action":      eventType,
+			"eventType":   eventType,
+			"sid":         "sid-" + reqID,
+			"payload":     payload,
+			"features":    features,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("evaluate %s expected 200, got %d: %s", reqID, code, string(raw))
+		}
+		var out evaluateResp
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode %s: %v", reqID, err)
+		}
+		return out
+	}
+
+	// 1. auth.reg_sms_send without regStageToken -> REJECT (R-14).
+	dSMSBypass := evalReg("req-reg-sms-bypass", "auth.reg_sms_send", map[string]any{
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_1",
+	}, map[string]any{})
+	if dSMSBypass.Effect != "REJECT" || dSMSBypass.ReasonCategory != "VOLUME_RISK" {
+		t.Fatalf("expected REJECT (VOLUME_RISK) for SMS bypass, got %+v", dSMSBypass)
+	}
+
+	// 2. auth.reg_email_send first send (no sendSessionToken, captcha_verified=false) -> CHALLENGE (R-15).
+	dEmail1 := evalReg("req-reg-email-1", "auth.reg_email_send", map[string]any{
+		"email":    "alice@example.com",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_1",
+	}, map[string]any{"captcha_verified": false})
+	if dEmail1.Effect != "CHALLENGE" || dEmail1.ReasonCategory != "VOLUME_RISK" {
+		t.Fatalf("expected CHALLENGE (VOLUME_RISK) for first email send, got %+v", dEmail1)
+	}
+
+	// 3. Issue first email OTP -> returns sendSessionToken.
+	code, rawIssue1 := postJSON("/v1/auth/reg/otp/issue", map[string]any{
+		"tenantId": "t_A",
+		"channel":  "email",
+		"target":   "alice@example.com",
+		"code":     "111111",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("issue otp 1 expected 200, got %d: %s", code, string(rawIssue1))
+	}
+	var issue1 struct {
+		SendSessionToken string `json:"sendSessionToken"`
+	}
+	if err := json.Unmarshal(rawIssue1, &issue1); err != nil || issue1.SendSessionToken == "" {
+		t.Fatalf("expected sendSessionToken from issue 1, got %s (%v)", string(rawIssue1), err)
+	}
+
+	// 4. First resend with same email & env (SendCount == 1) -> PASS (exempt!).
+	dEmailExempt := evalReg("req-reg-email-exempt", "auth.reg_email_send", map[string]any{
+		"sendSessionToken": issue1.SendSessionToken,
+		"email":            "alice@example.com",
+		"ip24":             "203.0.113.0/24",
+		"deviceId":         "dev_1",
+	}, map[string]any{"captcha_verified": false})
+	if dEmailExempt.Effect != "PASS" {
+		t.Fatalf("expected PASS on first same-email same-env resend, got %+v", dEmailExempt)
+	}
+
+	// 5. Resend email OTP (SendCount == 2) -> re-evaluate flips back to CHALLENGE (R-15).
+	code, rawIssue2 := postJSON("/v1/auth/reg/otp/issue", map[string]any{
+		"tenantId":         "t_A",
+		"channel":          "email",
+		"target":           "alice@example.com",
+		"code":             "222222",
+		"sendSessionToken": issue1.SendSessionToken,
+		"ip24":             "203.0.113.0/24",
+		"deviceId":         "dev_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("issue otp 2 expected 200, got %d: %s", code, string(rawIssue2))
+	}
+	dEmail2 := evalReg("req-reg-email-2", "auth.reg_email_send", map[string]any{
+		"sendSessionToken": issue1.SendSessionToken,
+		"email":            "alice@example.com",
+		"ip24":             "203.0.113.0/24",
+		"deviceId":         "dev_1",
+	}, map[string]any{"captcha_verified": false})
+	if dEmail2.Effect != "CHALLENGE" || dEmail2.ReasonCategory != "VOLUME_RISK" {
+		t.Fatalf("expected CHALLENGE on second resend, got %+v", dEmail2)
+	}
+
+	// 6. Verify previous code "111111" within dual-slot grace window -> 200 with regStageToken.
+	code, rawVer := postJSON("/v1/auth/reg/otp/verify", map[string]any{
+		"tenantId": "t_A",
+		"channel":  "email",
+		"target":   "alice@example.com",
+		"code":     "111111",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("verify prev otp expected 200, got %d: %s", code, string(rawVer))
+	}
+	var verResp struct {
+		Verified      bool   `json:"verified"`
+		RegStageToken string `json:"regStageToken"`
+	}
+	if err := json.Unmarshal(rawVer, &verResp); err != nil || !verResp.Verified || verResp.RegStageToken == "" {
+		t.Fatalf("unexpected verify response: %s (%v)", string(rawVer), err)
+	}
+
+	// 7. auth.reg_sms_send with regStageToken + matching env -> PASS; drifted ip24 -> REJECT (R-14).
+	dSMSPass := evalReg("req-reg-sms-pass", "auth.reg_sms_send", map[string]any{
+		"regStageToken": verResp.RegStageToken,
+		"ip24":          "203.0.113.0/24",
+		"deviceId":      "dev_1",
+	}, map[string]any{})
+	if dSMSPass.Effect != "PASS" {
+		t.Fatalf("expected PASS for SMS with valid stage token, got %+v", dSMSPass)
+	}
+	dSMSDrift := evalReg("req-reg-sms-drift", "auth.reg_sms_send", map[string]any{
+		"regStageToken": verResp.RegStageToken,
+		"ip24":          "198.51.100.0/24",
+		"deviceId":      "dev_1",
+	}, map[string]any{})
+	if dSMSDrift.Effect != "REJECT" || dSMSDrift.ReasonCategory != "VOLUME_RISK" {
+		t.Fatalf("expected REJECT for SMS with drifted ip24, got %+v", dSMSDrift)
+	}
+
+	// Consume stage token once -> 200, second consume -> 401.
+	code, rawCons1 := postJSON("/v1/auth/reg/stage/consume", map[string]any{
+		"tenantId":      "t_A",
+		"regStageToken": verResp.RegStageToken,
+		"ip24":          "203.0.113.0/24",
+		"deviceId":      "dev_1",
+	})
+	if code != http.StatusOK || !strings.Contains(string(rawCons1), `"consumed":true`) {
+		t.Fatalf("consume stage token 1 expected 200 consumed=true, got %d: %s", code, string(rawCons1))
+	}
+	code, _ = postJSON("/v1/auth/reg/stage/consume", map[string]any{
+		"tenantId":      "t_A",
+		"regStageToken": verResp.RegStageToken,
+		"ip24":          "203.0.113.0/24",
+		"deviceId":      "dev_1",
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("consume stage token replay expected 401, got %d", code)
+	}
+
+	// 8. 5-attempt burn-on-failure on a second target.
+	code, _ = postJSON("/v1/auth/reg/otp/issue", map[string]any{
+		"tenantId": "t_A",
+		"channel":  "sms",
+		"target":   "+14155550199",
+		"code":     "999888",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_2",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("issue burn target otp expected 200, got %d", code)
+	}
+	for i := 1; i <= 4; i++ {
+		c, _ := postJSON("/v1/auth/reg/otp/verify", map[string]any{
+			"tenantId": "t_A",
+			"channel":  "sms",
+			"target":   "+14155550199",
+			"code":     "000000",
+			"ip24":     "203.0.113.0/24",
+			"deviceId": "dev_2",
+		})
+		if c != http.StatusUnauthorized {
+			t.Fatalf("wrong attempt %d expected 401, got %d", i, c)
+		}
+	}
+	code, rawBurn := postJSON("/v1/auth/reg/otp/verify", map[string]any{
+		"tenantId": "t_A",
+		"channel":  "sms",
+		"target":   "+14155550199",
+		"code":     "000000",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_2",
+	})
+	if code != http.StatusTooManyRequests || !strings.Contains(string(rawBurn), `"otp_burned"`) {
+		t.Fatalf("5th wrong attempt expected 429 otp_burned, got %d: %s", code, string(rawBurn))
+	}
+	code, _ = postJSON("/v1/auth/reg/otp/verify", map[string]any{
+		"tenantId": "t_A",
+		"channel":  "sms",
+		"target":   "+14155550199",
+		"code":     "999888",
+		"ip24":     "203.0.113.0/24",
+		"deviceId": "dev_2",
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("6th attempt with real code after burn expected 401, got %d", code)
+	}
+
+	// 9. Verify /metrics contains risk_regfunnel_ops_total.
+	mResp, err := http.Get(srv.base + "/metrics")
+	if err != nil {
+		t.Fatalf("get metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	mRaw, _ := io.ReadAll(mResp.Body)
+	metricsText := string(mRaw)
+	for _, needle := range []string{
+		`risk_regfunnel_ops_total{op="otp_issued"} 3`,
+		`risk_regfunnel_ops_total{op="otp_verified"} 1`,
+		`risk_regfunnel_ops_total{op="otp_burned"} 1`,
+		`risk_regfunnel_ops_total{op="stage_issued"} 1`,
+		`risk_regfunnel_ops_total{op="stage_valid"} 2`,
+		`risk_regfunnel_ops_total{op="captcha_exempt"} 1`,
+		`risk_regfunnel_ops_total{op="captcha_required"} 2`,
+	} {
+		if !strings.Contains(metricsText, needle) {
+			t.Fatalf("expected metric %q in /metrics:\n%s", needle, metricsText)
+		}
+	}
+}

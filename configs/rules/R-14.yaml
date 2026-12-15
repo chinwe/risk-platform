@@ -1,0 +1,40 @@
+id: R-14
+name: REG_SMS_STAGE_BYPASS
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-3.2, AT1-2.2]
+desc: 注册串行漏斗防绕过：未持有有效 Email->SMS 阶段令牌或环境漂移直接请求发送注册短信，立即阻断
+
+when:
+  event: auth.reg_sms_send
+
+features:
+  - reg_stage_valid
+
+expr: "reg_stage_valid == false"
+
+priority: 98
+score: 95
+decision: REJECT
+short_circuit: true
+category: VOLUME_RISK
+evidence_required: 2
+
+action:
+  - block_ip: { duration: 15m }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: 缺少或无效的 Email->SMS 阶段令牌直接发短信
+    kind: hit
+    given: { reg_stage_valid: false }
+    expect: REJECT
+  - name: 持有合法绑定的 Email->SMS 阶段令牌
+    kind: miss
+    given: { reg_stage_valid: true }
+    expect: PASS
+  - name: 阶段令牌未提供回落默认值 false 触发拦截
+    kind: boundary
+    given: { reg_stage_valid: false }
+    expect: REJECT

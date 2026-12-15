@@ -8,6 +8,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/feature"
+	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -19,6 +20,7 @@ type WindowFeatureProvider struct {
 	ssfSignals ssf.SignalStore
 	dbscStore  dbsc.Store
 	agentGov   *agentgov.Governor
+	regFunnel  *regfunnel.Manager
 	nowFunc    func() time.Time
 }
 
@@ -51,6 +53,23 @@ func (p *WindowFeatureProvider) SetAgentGovernor(gov *agentgov.Governor) {
 		return
 	}
 	p.agentGov = gov
+}
+
+func (p *WindowFeatureProvider) SetRegFunnel(mgr *regfunnel.Manager) {
+	if p == nil {
+		return
+	}
+	p.regFunnel = mgr
+}
+
+func PayloadString(payload map[string]any, key string) string {
+	if payload == nil {
+		return ""
+	}
+	if v, ok := payload[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 func ResolveSessionID(req DecideRequest) string {
@@ -123,6 +142,23 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 				out["agent_delegation_depth"] = depth
 				out["agent_scope_escalated"] = escalated
 				out["agent_hitl_approved"] = approved
+			}
+		}
+		if eventType == "auth.reg_sms_send" && p.regFunnel != nil {
+			token := PayloadString(req.Payload, "regStageToken")
+			ip24 := PayloadString(req.Payload, "ip24")
+			devID := PayloadString(req.Payload, "deviceId")
+			if valid, err := p.regFunnel.ValidateStageToken(ctx, req.TenantID, token, ip24, devID, false); err == nil {
+				out["reg_stage_valid"] = valid
+			}
+		}
+		if eventType == "auth.reg_email_send" && p.regFunnel != nil {
+			sessTok := PayloadString(req.Payload, "sendSessionToken")
+			email := PayloadString(req.Payload, "email")
+			ip24 := PayloadString(req.Payload, "ip24")
+			devID := PayloadString(req.Payload, "deviceId")
+			if assess, err := p.regFunnel.EvaluateSendCaptcha(ctx, req.TenantID, sessTok, email, ip24, devID); err == nil {
+				out["reg_captcha_required"] = assess.CaptchaRequired
 			}
 		}
 	}

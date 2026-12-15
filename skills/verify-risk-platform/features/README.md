@@ -24,4 +24,6 @@ User-facing journeys verified against real compiled binaries:
 
 18. AI Agent OBO delegation governance & HITL step-up approval (`agent-delegation-hitl.md`): verifies `R-13` (`AGENT_DELEGATION_VIOLATION`) scope-escalation and max-depth `REJECT`, `POST /v1/agent/approvals` + self-approval `403` guard + distinct human `approve` (`200`), automatic `agent_hitl_approved` resolution flipping `R-08` `CHALLENGE -> PASS`, and `risk_agent_gov_total` metrics.
 
+19. Registration anti-abuse funnel, dual-slot OTP & dynamic slider captcha (`reg-funnel-otp-captcha.md`): verifies `R-14` (`REG_SMS_STAGE_BYPASS`) stage bypass `REJECT`, `R-15` (`REG_CAPTCHA_REQUIRED`) first-send/resend dynamic exemption (`CHALLENGE -> PASS -> CHALLENGE`), `POST /v1/auth/reg/otp/{issue,verify}` dual-slot grace window & 5-attempt burn (`429`), `regStageToken` IP/device binding (`PASS` vs drift `REJECT`), `POST /v1/auth/reg/stage/consume`, and `risk_regfunnel_ops_total` metrics.
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

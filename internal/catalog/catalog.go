@@ -99,6 +99,9 @@ var featureRegistry = map[string]Feature{
 	"agent_hitl_approved":     {Key: "agent_hitl_approved", Definition: "AI Agent 敏感工具调用是否已获人工 HITL 审批通过", ImplType: "agent_hitl", Window: "5m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 	"ssf_session_revoked":     {Key: "ssf_session_revoked", Definition: "OpenID SSF/CAEP 会话撤销或凭证变更信号", ImplType: "ssf_signal_store", Window: "30m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 	"ssf_account_compromised": {Key: "ssf_account_compromised", Definition: "OpenID RISC 账号失陷高危信号", ImplType: "ssf_signal_store", Window: "30m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"reg_stage_valid":         {Key: "reg_stage_valid", Definition: "注册串行漏斗 Email->SMS 阶段令牌是否有效", ImplType: "reg_funnel", Window: "10m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"reg_captcha_required":    {Key: "reg_captcha_required", Definition: "注册发码动态滑块是否强制要求校验", ImplType: "reg_funnel", Window: "10m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: true},
+	"captcha_verified":        {Key: "captcha_verified", Definition: "当前注册请求是否已通过人机滑块验证", ImplType: "captcha_verifier", Window: "request", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 
 	"legacy_ip_reputation": {Key: "legacy_ip_reputation", Definition: "旧版 IP 信誉分（已下线）", ImplType: "mysql_cached", Window: "lifetime", Type: TypeNumber, Status: StatusDeprecated},
 }
