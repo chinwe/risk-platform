@@ -285,7 +285,7 @@ if [[ "$SSF_OK_CODE" != "202" ]]; then
   exit 1
 fi
 
-if [[ "${SSF_SET: -1}" == "X" ]]; then SSF_TAMPERED="${SSF_SET%?}Y"; else SSF_TAMPERED="${SSF_SET%?}X"; fi
+SSF_SIG="${SSF_SET##*.}"; if [[ "${SSF_SIG:0:1}" == "A" ]]; then SSF_TAMPERED="${SSF_SET%.*}.Z${SSF_SIG:1}"; else SSF_TAMPERED="${SSF_SET%.*}.A${SSF_SIG:1}"; fi
 SSF_BAD_OUT="${EVIDENCE_DIR}/last_ssf_bad.json"
 SSF_BAD_CODE="$(curl -sS -o "$SSF_BAD_OUT" -w '%{http_code}' -X POST "http://127.0.0.1:${PORT}/v1/signals/ssf" \
   -H 'Content-Type: application/secevent+jwt' \
@@ -333,6 +333,7 @@ grep -q 'risk_shadow_eval_total{outcome="diff"' "${EVIDENCE_DIR}/last_metrics.tx
 grep -q 'risk_policy_reload_total{outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="session-revoked",outcome="accepted"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
 grep -q 'risk_ssf_signals_total{event_type="unknown",outcome="rejected"} 1' "${EVIDENCE_DIR}/last_metrics.txt"
+grep -q 'risk_evaluate_duration_seconds_bucket{le="+Inf"}' "${EVIDENCE_DIR}/last_metrics.txt"
 run_gate "live_http_surface" python3 - "${EVIDENCE_DIR}/last_metrics.txt" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
