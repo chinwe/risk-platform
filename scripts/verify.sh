@@ -904,6 +904,109 @@ assert 'risk_agent_gov_total{op="hitl_matched"} 1' in metrics_txt, "missing risk
 PY
 
 
+run_gate "live_http_surface" python3 - "http://127.0.0.1:${PORT}" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+base = sys.argv[1]
+
+def req_json(path, payload):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+st, d_bypass = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-reg-sms-bypass",
+    "subjectType": "user",
+    "subjectId": "reg_verify_u1",
+    "tenantId": "t_A",
+    "action": "auth.reg_sms_send",
+    "eventType": "auth.reg_sms_send",
+    "sid": "sid-verify-reg-1",
+    "payload": {"ip24": "203.0.113.0/24", "deviceId": "dev_v1"},
+    "features": {},
+})
+assert st == 200 and d_bypass["effect"] == "REJECT" and d_bypass["reasonCategory"] == "VOLUME_RISK", f"expected R-14 REJECT, got {st} {d_bypass}"
+
+st, d_cap1 = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-reg-email-1",
+    "subjectType": "user",
+    "subjectId": "reg_verify_u1",
+    "tenantId": "t_A",
+    "action": "auth.reg_email_send",
+    "eventType": "auth.reg_email_send",
+    "sid": "sid-verify-reg-2",
+    "payload": {"email": "verify@example.com", "ip24": "203.0.113.0/24", "deviceId": "dev_v1"},
+    "features": {"captcha_verified": False},
+})
+assert st == 200 and d_cap1["effect"] == "CHALLENGE", f"expected R-15 CHALLENGE on first send, got {st} {d_cap1}"
+
+st, iss1 = req_json("/v1/auth/reg/otp/issue", {
+    "tenantId": "t_A",
+    "channel": "email",
+    "target": "verify@example.com",
+    "code": "111222",
+    "ip24": "203.0.113.0/24",
+    "deviceId": "dev_v1",
+})
+assert st == 200 and iss1.get("sendSessionToken"), f"expected sendSessionToken, got {st} {iss1}"
+sess_tok = iss1["sendSessionToken"]
+
+st, d_exempt = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-reg-email-exempt",
+    "subjectType": "user",
+    "subjectId": "reg_verify_u1",
+    "tenantId": "t_A",
+    "action": "auth.reg_email_send",
+    "eventType": "auth.reg_email_send",
+    "sid": "sid-verify-reg-3",
+    "payload": {"sendSessionToken": sess_tok, "email": "verify@example.com", "ip24": "203.0.113.0/24", "deviceId": "dev_v1"},
+    "features": {"captcha_verified": False},
+})
+assert st == 200 and d_exempt["effect"] == "PASS", f"expected PASS on exempt resend, got {st} {d_exempt}"
+
+st, ver = req_json("/v1/auth/reg/otp/verify", {
+    "tenantId": "t_A",
+    "channel": "email",
+    "target": "verify@example.com",
+    "code": "111222",
+    "ip24": "203.0.113.0/24",
+    "deviceId": "dev_v1",
+})
+assert st == 200 and ver.get("verified") is True and ver.get("regStageToken"), f"expected regStageToken, got {st} {ver}"
+stage_tok = ver["regStageToken"]
+
+st, d_sms_ok = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-reg-sms-ok",
+    "subjectType": "user",
+    "subjectId": "reg_verify_u1",
+    "tenantId": "t_A",
+    "action": "auth.reg_sms_send",
+    "eventType": "auth.reg_sms_send",
+    "sid": "sid-verify-reg-4",
+    "payload": {"regStageToken": stage_tok, "ip24": "203.0.113.0/24", "deviceId": "dev_v1"},
+    "features": {},
+})
+assert st == 200 and d_sms_ok["effect"] == "PASS", f"expected PASS with valid regStageToken, got {st} {d_sms_ok}"
+
+st, cons = req_json("/v1/auth/reg/stage/consume", {
+    "tenantId": "t_A",
+    "regStageToken": stage_tok,
+    "ip24": "203.0.113.0/24",
+    "deviceId": "dev_v1",
+})
+assert st == 200 and cons.get("consumed") is True, f"expected stage consume 200, got {st} {cons}"
+
+with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
+    metrics_txt = resp.read().decode()
+assert 'risk_regfunnel_ops_total{op="otp_issued"} 1' in metrics_txt, "missing risk_regfunnel_ops_total otp_issued"
+assert 'risk_regfunnel_ops_total{op="stage_issued"} 1' in metrics_txt, "missing risk_regfunnel_ops_total stage_issued"
+assert 'risk_regfunnel_ops_total{op="captcha_exempt"} 1' in metrics_txt, "missing risk_regfunnel_ops_total captcha_exempt"
+PY
+
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""

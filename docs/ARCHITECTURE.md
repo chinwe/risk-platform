@@ -442,6 +442,7 @@ sequenceDiagram
 | `risk_event_ingest_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/feature/ingest.go` (`internal/metrics/histogram.go`) |
 | `risk_dbsc_ops_total` | Counter | `op` (`challenge`/`register`/`verify`/`revoke`/`replay_blocked`/`invalid`) | `internal/dbsc/dbsc.go` |
 | `risk_agent_gov_total` | Counter | `op` (`chain_ok`/`chain_escalated`/`chain_depth_exceeded`/`hitl_requested`/`hitl_approved`/`hitl_denied`/`hitl_matched`) | `internal/agentgov/gov.go` |
+| `risk_regfunnel_ops_total` | Counter | `op` (`otp_issued`/`otp_verified`/`otp_failed`/`otp_burned`/`stage_issued`/`stage_valid`/`stage_rejected`/`captcha_exempt`/`captcha_required`) | `internal/regfunnel/funnel.go` |
 
 ### 性能基准回归门禁（`make bench` / `scripts/bench_gate.sh`）
 
@@ -469,6 +470,7 @@ sequenceDiagram
 | `TestE2E_DBSCBindingAndSessionReplayClosedLoop` | `POST /v1/auth/dbsc/{challenge,register,verify,revoke}` ES256 PoP 绑定、单次挑战防重放、错误密钥 `401`、`dbsc_bound` 自动解析驱动 `R-05` `REJECT -> PASS -> REJECT` 闭环及 `risk_dbsc_ops_total` 指标断言 |
 | `TestE2E_SSFAsymmetricJWKSAndSignalReverseLoop` | `httptest` JWKS 服务器提供 `ES256`/`RS256` 公钥 -> 推送 CAEP `session-revoked` 与 RISC `account-compromised` SET -> `POST /v1/risk/evaluate` (`session.refresh`) 即时触发 `R-12` (`CHALLENGE`) 与 `R-11` (`REJECT`)、`alg=none`/无效签名返回 `400 authentication_failed`、异步 JSONL `RevocationEvent` 落盘与 `risk_ssf_jwks_fetch_total`/`risk_ssf_eventbus_total` 指标断言 |
 | `TestE2E_AgentDelegationChainAndHITLApprovalClosedLoop` | AI Agent OBO 越权提权与 4 跳超限触发 `R-13` (`REJECT`)、合法衰减链敏感调用触发 `R-08` (`CHALLENGE`)、`POST /v1/agent/approvals` 建单、自审批 `403` 拦截、人工审批通过后同调用翻转 `PASS` 及 `risk_agent_gov_total` 指标断言 |
+| `TestE2E_RegistrationFunnelOTPAndCaptchaExemptionClosedLoop` | `auth.reg_sms_send` 无令牌触发 `R-14` (`REJECT`)、`auth.reg_email_send` 首发/首重发豁免/二次重发驱动 `R-15` (`CHALLENGE -> PASS -> CHALLENGE`)、双槽位宽限期旧码核销签发 `regStageToken`、IP 漂移拦截、5 次错码即焚（`429 otp_burned`）及 `risk_regfunnel_ops_total` 指标断言 |
 
 
 ### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
@@ -483,6 +485,13 @@ sequenceDiagram
 - **HITL 人工二次审批状态机与防自审批**：`Governor` 管理 `PENDING -> APPROVED | DENIED` 审批工单生命周期（默认 `-agent-hitl-ttl=5m`），拒绝 `approverId == subjectId` 的自审批（`403 self_approval_forbidden`）及重复状态跃迁（`409 invalid_transition`），并在审批后主动失效 L1 `agent.tool_call` 缓存。
 - **Redis 原子存储（`internal/adapter/redis/agent_approval.go`）**：通过 Lua 脚本原子维护工单键 `risk:agent:hitl:{tenant}:{approvalID}` 与批准索引键 `risk:agent:hitl:idx:{tenant}:{subject}:{tool}:{argsHash}`（TTL 自动对齐 `expiresAt - nowSec`）。
 - **HTTP 端点与特征闭环**：提供 `POST /v1/agent/approvals`、`POST /v1/agent/approvals/{approve,deny}` 与 `GET /v1/agent/approvals/{id}`；`WindowFeatureProvider` 与 `redis.FeatureProvider` 在每次 `agent.tool_call` 评估时实时调用 `AssessToolCall` 注入 `agent_delegation_depth`、`agent_scope_escalated`、`agent_hitl_approved`（不将单次 OBO 链缓存到 L1），闭合 `R-08` `CHALLENGE -> PASS` 闭环并暴露 `risk_agent_gov_total` 指标。
+
+### 注册反滥用串行漏斗、双槽位零明文 OTP 与动态滑块豁免（`internal/regfunnel`, `internal/adapter/redis/regfunnel_store.go`）
+
+- **纯内核双槽位零明文 OTP 与错码即焚（`internal/regfunnel`）**：使用 Go 标准库 `crypto/hmac` + `crypto/sha256` + `crypto/subtle` 实现 `HashTarget`/`HashOTP`（Redis 与内存均零明文存储）；重发时原子将未过期 `currHash` 移入 `prevHash`（默认 60s 宽限期），校验采用常量时间比对，单目标累计 5 次错误立即销毁并返 `429 otp_burned`（`ErrOTPBurned`）。
+- **串行漏斗阶段令牌与动态滑块状态机**：邮箱 OTP 核销后签发绑定 `ip24`/`deviceId` 的 `StageToken`（`rst_*`，默认 `-reg-stage-ttl=10m`）；`SendSession` 维护分级冷却（30s/60s/120s）与动态滑块豁免策略——仅在 `SendCount == 1` 且邮箱/IP24/设备未漂移时免滑块，其余情况均要求滑块。
+- **Redis 原子 Lua 存储（`internal/adapter/redis/regfunnel_store.go`）**：维护 `risk:reg:otp:{tenant}:{channel}:{targetHash}`、`risk:reg:stage:{tenant}:{token}`、`risk:reg:sess:{tenant}:{token}`，提供原子双槽位移位、原子校验消费与 5 次即焚。
+- **规则与 HTTP 闭环**：新增 `R-14`（`REG_SMS_STAGE_BYPASS`，`auth.reg_sms_send` 缺令牌或环境漂移短路 `REJECT`）与 `R-15`（`REG_CAPTCHA_REQUIRED`，`auth.reg_email_send` 动态滑块 `CHALLENGE`）；开放 `POST /v1/auth/reg/otp/issue`、`POST /v1/auth/reg/otp/verify`、`POST /v1/auth/reg/stage/consume`，支持 `-reg-otp-pepper`/`-reg-stage-ttl`/`-reg-otp-ttl`，`WindowFeatureProvider` 与 `redis.FeatureProvider` 每次实时计算 `reg_stage_valid` 与 `reg_captcha_required`（不写 L1 缓存），并暴露 `risk_regfunnel_ops_total` 指标。
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 
