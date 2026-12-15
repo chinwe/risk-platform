@@ -398,6 +398,12 @@ sequenceDiagram
 | `risk_ssf_signals_total` | Counter | `event_type`, `outcome` (`accepted`/`duplicate`/`rejected`) | `internal/ssf/ssf.go` |
 | `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
+| `risk_evaluate_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/server/http.go` (`internal/metrics/histogram.go`) |
+| `risk_feature_fetch_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/adapter/redis/provider.go` (`internal/metrics/histogram.go`) |
+
+### 性能基准回归门禁（`make bench` / `scripts/bench_gate.sh`）
+
+`make bench` 在 `internal/engine/bench_test.go` 上执行 5 轮 `-benchmem` 基准测试（加载真实 `configs/rules` 覆盖 `R-01`、`R-01-PRO` 覆写、`PolicyRouter` Shadow 与 Canary 50% 分桶），统计各用例 `ns/op`、`B/op` 与 `allocs/op` 的中位数及最小/最大区间，写入 `.verify/bench-evidence.json` 并强制校验中位数延迟与分配上限门禁。
 
 ### E2E 自动化测试矩阵（`test/e2e/e2e_test.go`）
 
