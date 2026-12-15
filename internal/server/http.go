@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chinwe/risk-platform/internal/engine"
+	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/service"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -20,6 +22,7 @@ type HTTPServer struct {
 	svc            *service.RiskDecideService
 	replay         *engine.ReplayService
 	ssf            *ssf.Receiver
+	ingestor       *feature.Ingestor
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -44,6 +47,10 @@ func (s *HTTPServer) SetSSFReceiver(rx *ssf.Receiver) {
 	s.ssf = rx
 }
 
+func (s *HTTPServer) SetEventIngestor(ing *feature.Ingestor) {
+	s.ingestor = ing
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -57,6 +64,7 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/risk/evaluate", s.handleEvaluate)
 	mux.HandleFunc("POST /v1/risk/replay", s.handleReplay)
+	mux.HandleFunc("POST /v1/events/ingest", s.handleEventIngest)
 	mux.HandleFunc("POST /v1/signals/ssf", s.handleSSFSignal)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -84,6 +92,39 @@ func (s *HTTPServer) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 	s.evalLatency.Observe(time.Since(start))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(view)
+}
+
+func (s *HTTPServer) handleEventIngest(w http.ResponseWriter, r *http.Request) {
+	if s.ingestor == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var ev feature.IngestEvent
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&ev); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	res, err := s.ingestor.Ingest(r.Context(), ev)
+	if err != nil {
+		switch {
+		case errors.Is(err, feature.ErrInvalidEvent):
+			writeJSONError(w, http.StatusBadRequest, "invalid_event")
+		case errors.Is(err, feature.ErrIngestSaturated):
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusTooManyRequests, "ingest_saturated")
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, "ingest_unavailable")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
 func (s *HTTPServer) handleReplay(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +205,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.ssf != nil {
 		_, _ = w.Write([]byte(s.ssf.PrometheusMetrics()))
+	}
+	if s.ingestor != nil {
+		_, _ = w.Write([]byte(s.ingestor.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))
