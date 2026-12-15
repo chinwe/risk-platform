@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
@@ -25,6 +26,7 @@ type HTTPServer struct {
 	ssf            *ssf.Receiver
 	ingestor       *feature.Ingestor
 	dbsc           *dbsc.Verifier
+	agentGov       *agentgov.Governor
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -57,6 +59,10 @@ func (s *HTTPServer) SetDBSCVerifier(v *dbsc.Verifier) {
 	s.dbsc = v
 }
 
+func (s *HTTPServer) SetAgentGovernor(gov *agentgov.Governor) {
+	s.agentGov = gov
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -76,6 +82,10 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/auth/dbsc/register", s.handleDBSCRegister)
 	mux.HandleFunc("POST /v1/auth/dbsc/verify", s.handleDBSCVerify)
 	mux.HandleFunc("POST /v1/auth/dbsc/revoke", s.handleDBSCRevoke)
+	mux.HandleFunc("POST /v1/agent/approvals", s.handleAgentApprovalCreate)
+	mux.HandleFunc("POST /v1/agent/approvals/approve", s.handleAgentApprovalApprove)
+	mux.HandleFunc("POST /v1/agent/approvals/deny", s.handleAgentApprovalDeny)
+	mux.HandleFunc("GET /v1/agent/approvals/{id}", s.handleAgentApprovalGet)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -320,6 +330,121 @@ func writeDBSCError(w http.ResponseWriter, err error) {
 	}
 }
 
+
+func (s *HTTPServer) handleAgentApprovalCreate(w http.ResponseWriter, r *http.Request) {
+	if s.agentGov == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID  string `json:"tenantId"`
+		SubjectID string `json:"subjectId"`
+		ToolName  string `json:"toolName"`
+		ArgsHash  string `json:"argsHash"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	rec, err := s.agentGov.RequestApproval(r.Context(), req.TenantID, req.SubjectID, req.ToolName, req.ArgsHash, req.Reason)
+	if err != nil {
+		writeAgentGovError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(rec)
+}
+
+func (s *HTTPServer) handleAgentApprovalApprove(w http.ResponseWriter, r *http.Request) {
+	if s.agentGov == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID   string `json:"tenantId"`
+		ApprovalID string `json:"approvalId"`
+		ApproverID string `json:"approverId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	rec, err := s.agentGov.Approve(r.Context(), req.TenantID, req.ApprovalID, req.ApproverID)
+	if err != nil {
+		writeAgentGovError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rec)
+}
+
+func (s *HTTPServer) handleAgentApprovalDeny(w http.ResponseWriter, r *http.Request) {
+	if s.agentGov == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		TenantID   string `json:"tenantId"`
+		ApprovalID string `json:"approvalId"`
+		ApproverID string `json:"approverId"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	rec, err := s.agentGov.Deny(r.Context(), req.TenantID, req.ApprovalID, req.ApproverID, req.Reason)
+	if err != nil {
+		writeAgentGovError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rec)
+}
+
+func (s *HTTPServer) handleAgentApprovalGet(w http.ResponseWriter, r *http.Request) {
+	if s.agentGov == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenantId"))
+	rec, ok, err := s.agentGov.GetApproval(r.Context(), tenantID, id)
+	if err != nil {
+		writeAgentGovError(w, err)
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "approval_not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rec)
+}
+
+func writeAgentGovError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, agentgov.ErrInvalidRequest):
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+	case errors.Is(err, agentgov.ErrSelfApprovalForbidden):
+		writeJSONError(w, http.StatusForbidden, "self_approval_forbidden")
+	case errors.Is(err, agentgov.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "approval_not_found")
+	case errors.Is(err, agentgov.ErrInvalidTransition):
+		writeJSONError(w, http.StatusConflict, "invalid_transition")
+	case errors.Is(err, agentgov.ErrExpired):
+		writeJSONError(w, http.StatusConflict, "approval_expired")
+	default:
+		writeJSONError(w, http.StatusServiceUnavailable, "agent_gov_unavailable")
+	}
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -349,6 +474,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.dbsc != nil {
 		_, _ = w.Write([]byte(s.dbsc.PrometheusMetrics()))
+	}
+	if s.agentGov != nil {
+		_, _ = w.Write([]byte(s.agentGov.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))
