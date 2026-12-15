@@ -393,6 +393,8 @@ func (s *fakeRESPServer) serveConn(c net.Conn) {
 				if len(args) >= 4 {
 					key := args[3]
 					switch {
+					case key == "risk:degrade:leases":
+						val = 0
 					case strings.Contains(key, "login_fail_accounts_ip24"):
 						val = 20
 					case strings.Contains(key, "did_account_cnt_7d"):
@@ -1352,10 +1354,16 @@ func TestE2E_AdminPolicyRoutingAndRollback(t *testing.T) {
 	}
 }
 
+type degradeLeaseEntry struct {
+	level    int64
+	expireMs int64
+}
+
 type statefulRESPServer struct {
 	ln       net.Listener
 	mu       sync.Mutex
 	counters map[string]int64
+	leases   map[string]degradeLeaseEntry
 	incrs    []int64
 	wg       sync.WaitGroup
 }
@@ -1369,6 +1377,7 @@ func startStatefulRESPServer(t *testing.T) *statefulRESPServer {
 	s := &statefulRESPServer{
 		ln:       ln,
 		counters: make(map[string]int64),
+		leases:   make(map[string]degradeLeaseEntry),
 	}
 	s.wg.Add(1)
 	go func() {
@@ -1411,7 +1420,28 @@ func (s *statefulRESPServer) serveConn(c net.Conn) {
 			_, _ = w.WriteString("+PONG\r\n")
 		case "EVAL":
 			var val int64
-			if len(args) >= 8 {
+			if len(args) >= 8 && args[3] == "risk:degrade:leases" {
+				memberID := args[4]
+				level, _ := strconv.ParseInt(args[5], 10, 64)
+				expireMs, _ := strconv.ParseInt(args[6], 10, 64)
+				nowMs, _ := strconv.ParseInt(args[7], 10, 64)
+				s.mu.Lock()
+				if level > 0 && expireMs > nowMs {
+					s.leases[memberID] = degradeLeaseEntry{level: level, expireMs: expireMs}
+				} else {
+					delete(s.leases, memberID)
+				}
+				for k, e := range s.leases {
+					if e.expireMs <= nowMs {
+						delete(s.leases, k)
+						continue
+					}
+					if e.level > val {
+						val = e.level
+					}
+				}
+				s.mu.Unlock()
+			} else if len(args) >= 8 {
 				key := args[3]
 				incr, _ := strconv.ParseInt(args[7], 10, 64)
 				s.mu.Lock()
@@ -1692,5 +1722,150 @@ func TestE2E_VSaaSDeviceNVRRiskClosedLoop(t *testing.T) {
 	})
 	if fbStatus != http.StatusOK || fbResp.Effect != "CHALLENGE" || !containsString(fbResp.Obligations, "feature_fallback_challenge") {
 		t.Fatalf("expected CHALLENGE with feature_fallback_challenge when dev_rebind_owner_changed omitted, got status=%d resp=%+v raw=%s", fbStatus, fbResp, string(fbRaw))
+	}
+}
+
+func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
+	redisSrv := startStatefulRESPServer(t)
+
+	adminAddr := reserveLoopbackAddr(t)
+	adminBase := "http://" + adminAddr
+	const adminToken = "e2e-degrade-admin-secret"
+
+	replicaA := startRiskService(t,
+		"-admin-addr="+adminAddr,
+		"-admin-token="+adminToken,
+		"-redis-addr="+redisSrv.Addr(),
+		"-replica-id=pod-a",
+		"-degrade-sync-interval=100ms",
+		"-degrade-lease-ttl=2s",
+	)
+	replicaB := startRiskService(t,
+		"-redis-addr="+redisSrv.Addr(),
+		"-replica-id=pod-b",
+		"-degrade-sync-interval=100ms",
+		"-degrade-lease-ttl=2s",
+	)
+
+	evalOAuth := func(baseURL, reqID string) evaluateResp {
+		t.Helper()
+		status, raw, view := postEvaluate(t, baseURL, map[string]any{
+			"requestId":   reqID,
+			"subjectType": "user",
+			"subjectId":   "u_deg_e2e",
+			"tenantId":    "t_deg_e2e",
+			"action":      "oauth.consent",
+			"eventType":   "oauth.consent",
+			"sid":         "sid-" + reqID,
+			"payload":     map[string]any{},
+			"features": map[string]any{
+				"oauth_app_verified":    true,
+				"oauth_high_priv_scope": false,
+			},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST %s/v1/risk/evaluate expected 200, got %d: %s", baseURL, status, string(raw))
+		}
+		return view
+	}
+
+	if initA := evalOAuth(replicaA.base, "req-deg-init-a"); initA.Effect != "PASS" || initA.Degraded {
+		t.Fatalf("expected replica A initial PASS non-degraded, got %+v", initA)
+	}
+	if initB := evalOAuth(replicaB.base, "req-deg-init-b"); initB.Effect != "PASS" || initB.Degraded {
+		t.Fatalf("expected replica B initial PASS non-degraded, got %+v", initB)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	putDegrade := func(body string) struct {
+		EffectiveState string `json:"effectiveState"`
+	} {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPut, adminBase+"/admin/v1/degrade", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new PUT /admin/v1/degrade: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT /admin/v1/degrade: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT /admin/v1/degrade expected 200, got %d: %s", resp.StatusCode, string(raw))
+		}
+		var out struct {
+			EffectiveState string `json:"effectiveState"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode PUT /admin/v1/degrade: %v", err)
+		}
+		return out
+	}
+
+	// Wait for admin server port to accept connections before calling PUT.
+	adminReadyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(adminReadyDeadline) {
+		req, _ := http.NewRequest(http.MethodGet, adminBase+"/admin/v1/degrade", nil)
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		if resp, err := client.Do(req); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	d2Out := putDegrade(`{"state":"D2","ttlSec":30,"actor":"e2e","reason":"cluster_drill"}`)
+	if d2Out.EffectiveState != "D2" {
+		t.Fatalf("expected effectiveState=D2 on replica A, got %+v", d2Out)
+	}
+
+	// Poll Replica B until it observes D2 from the shared Redis lease and fails closed on oauth.consent.
+	var propagated bool
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		res := evalOAuth(replicaB.base, fmt.Sprintf("req-deg-b-d2-%d", i))
+		if res.Effect == "REJECT" && res.Degraded {
+			propagated = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !propagated {
+		t.Fatal("replica B did not observe D2 fail-closed propagation within deadline")
+	}
+
+	normOut := putDegrade(`{"state":"NORMAL","actor":"e2e","reason":"recover"}`)
+	if normOut.EffectiveState != "NORMAL" {
+		t.Fatalf("expected effectiveState=NORMAL on replica A, got %+v", normOut)
+	}
+
+	// Poll Replica B until it recovers to PASS (non-degraded).
+	var recovered bool
+	deadline = time.Now().Add(5 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		res := evalOAuth(replicaB.base, fmt.Sprintf("req-deg-b-norm-%d", i))
+		if res.Effect == "PASS" && !res.Degraded {
+			recovered = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatal("replica B did not recover to NORMAL within deadline")
+	}
+
+	metricsA := getMetrics(t, replicaA.base)
+	for _, want := range []string{
+		`risk_degrade_state{state="NORMAL"} 1`,
+		`risk_admin_degrade_change_total{outcome="success"} 2`,
+	} {
+		if !strings.Contains(metricsA, want) {
+			t.Fatalf("expected replica A /metrics to contain %q, got:\n%s", want, metricsA)
+		}
 	}
 }

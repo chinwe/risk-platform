@@ -541,6 +541,50 @@ curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics_adm
 grep -q 'risk_admin_routing_change_total{action="update",outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics_admin.txt"
 grep -q 'risk_admin_routing_change_total{action="rollback",outcome="success"} 1' "${EVIDENCE_DIR}/last_metrics_admin.txt"
 
+DEGRADE_GET_OUT="${EVIDENCE_DIR}/last_admin_degrade_get.json"
+curl -fsS "http://127.0.0.1:${ADMIN_PORT}/admin/v1/degrade"   -H 'Authorization: Bearer verify-admin-secret'   > "$DEGRADE_GET_OUT"
+run_gate "live_http_surface" python3 - "$DEGRADE_GET_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effectiveState"] == "NORMAL", f"expected initial NORMAL degrade state, got {d}"
+PY
+
+DEGRADE_D2_OUT="${EVIDENCE_DIR}/last_admin_degrade_d2.json"
+curl -fsS -X PUT "http://127.0.0.1:${ADMIN_PORT}/admin/v1/degrade"   -H 'Authorization: Bearer verify-admin-secret'   -H 'Content-Type: application/json'   -d '{"state":"D2","ttlSec":30,"actor":"verify","reason":"drill"}'   > "$DEGRADE_D2_OUT"
+run_gate "live_http_surface" python3 - "$DEGRADE_D2_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effectiveState"] == "D2" and d["manualState"] == "D2", f"expected D2 manual state, got {d}"
+PY
+
+DEGRADE_EVAL_D2="${EVIDENCE_DIR}/last_evaluate_degrade_d2.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate"   -H 'Content-Type: application/json'   -d '{"requestId":"verify-deg-d2","subjectType":"user","subjectId":"u_deg_verify","tenantId":"t_A","action":"oauth.consent","eventType":"oauth.consent","sid":"sid-deg-d2","features":{"oauth_app_verified":true,"oauth_high_priv_scope":false}}'   > "$DEGRADE_EVAL_D2"
+run_gate "live_http_surface" python3 - "$DEGRADE_EVAL_D2" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "REJECT" and d["degraded"] is True, f"expected fail-closed REJECT degraded=true in D2, got {d}"
+PY
+
+DEGRADE_NORM_OUT="${EVIDENCE_DIR}/last_admin_degrade_normal.json"
+curl -fsS -X PUT "http://127.0.0.1:${ADMIN_PORT}/admin/v1/degrade"   -H 'Authorization: Bearer verify-admin-secret'   -H 'Content-Type: application/json'   -d '{"state":"NORMAL","actor":"verify","reason":"recover"}'   > "$DEGRADE_NORM_OUT"
+run_gate "live_http_surface" python3 - "$DEGRADE_NORM_OUT" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effectiveState"] == "NORMAL", f"expected NORMAL after recovery, got {d}"
+PY
+
+DEGRADE_EVAL_NORM="${EVIDENCE_DIR}/last_evaluate_degrade_normal.json"
+curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/risk/evaluate"   -H 'Content-Type: application/json'   -d '{"requestId":"verify-deg-norm","subjectType":"user","subjectId":"u_deg_verify","tenantId":"t_A","action":"oauth.consent","eventType":"oauth.consent","sid":"sid-deg-norm","features":{"oauth_app_verified":true,"oauth_high_priv_scope":false}}'   > "$DEGRADE_EVAL_NORM"
+run_gate "live_http_surface" python3 - "$DEGRADE_EVAL_NORM" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["effect"] == "PASS" and d["degraded"] is False, f"expected PASS degraded=false after recovery, got {d}"
+PY
+
+curl -fsS "http://127.0.0.1:${PORT}/metrics" > "${EVIDENCE_DIR}/last_metrics_degrade.txt"
+grep -q 'risk_degrade_state{state="NORMAL"} 1' "${EVIDENCE_DIR}/last_metrics_degrade.txt"
+grep -q 'risk_admin_degrade_change_total{outcome="success"} 2' "${EVIDENCE_DIR}/last_metrics_degrade.txt"
+
 kill -TERM "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
