@@ -12,7 +12,7 @@ func TestSSFSignalStoreSetAndGetOverRESP(t *testing.T) {
 	srv := startMockRESPServer(t, "ssf-secret", 2)
 	defer srv.Close()
 
-	client := NewRESPClient(srv.Addr(), "ssf-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "ssf-secret", 500*time.Millisecond)
 	store := NewSSFSignalStore(client)
 	now := int64(1700000000)
 
@@ -66,7 +66,7 @@ func TestSSFSignalStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewSSFSignalStore(client)
 	if err := store.SetSignal(context.Background(), "t_A", "u_1", ssf.SignalCAEPChallenge, 60, 1700000000); err == nil {
 		t.Fatal("expected SetSignal error when Redis unreachable")

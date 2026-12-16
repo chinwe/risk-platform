@@ -173,6 +173,7 @@ func main() {
 	degradeLeaseTTL := flag.Duration("degrade-lease-ttl", 10*time.Second, "Lease TTL for distributed degrade state in Redis (falls back to DEGRADE_LEASE_TTL)")
 	ingestMaxInFlight := flag.Int("ingest-max-inflight", 64, "Max concurrent in-flight event ingest writes (falls back to INGEST_MAX_INFLIGHT)")
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
+	shutdownDrainDelay := flag.Duration("shutdown-drain-delay", 0, "Delay after marking /readyz unready before HTTP shutdown (falls back to SHUTDOWN_DRAIN_DELAY)")
 	flag.Parse()
 
 	explicitFlags := make(map[string]bool)
@@ -224,6 +225,22 @@ func main() {
 	}
 	if resolvedLeaseTTL <= 0 {
 		logger.Error("degrade-lease-ttl must be positive", "value", resolvedLeaseTTL)
+		os.Exit(1)
+	}
+
+	resolvedShutdownDrainDelay := *shutdownDrainDelay
+	if !explicitFlags["shutdown-drain-delay"] {
+		if envVal := resolveFlagOrEnv("", "SHUTDOWN_DRAIN_DELAY"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid SHUTDOWN_DRAIN_DELAY", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedShutdownDrainDelay = parsed
+		}
+	}
+	if resolvedShutdownDrainDelay < 0 {
+		logger.Error("shutdown-drain-delay must be non-negative", "value", resolvedShutdownDrainDelay)
 		os.Exit(1)
 	}
 
@@ -515,6 +532,7 @@ func main() {
 
 	var fp service.FeatureProvider
 	var redisFP *redisadapter.FeatureProvider
+	var redisClient *redisadapter.Client
 	var leaseSyncer degrade.ClusterLeaseSyncer
 	var ingestor *feature.Ingestor
 	var ssfSignals ssf.SignalStore
@@ -531,7 +549,8 @@ func main() {
 	var spaceGuardMgr *spaceguard.Manager
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
-		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
+		client := redisadapter.NewClient(rAddr, rPass, 500*time.Millisecond)
+		redisClient = client
 		ssfSignals = redisadapter.NewSSFSignalStore(client)
 		dbscStore = redisadapter.NewDBSCStore(client)
 		agentApprovalStore = redisadapter.NewAgentApprovalStore(client)
@@ -869,6 +888,10 @@ func main() {
 	logger.Info("shutting down gracefully")
 	cancelSync()
 	srv.SetReady(false)
+	if resolvedShutdownDrainDelay > 0 {
+		logger.Info("readiness flipped to unready, draining endpoints", "drain_delay", resolvedShutdownDrainDelay.String())
+		time.Sleep(resolvedShutdownDrainDelay)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if adminHTTPSrv != nil {
@@ -892,6 +915,11 @@ func main() {
 	if auditStore != nil {
 		if err := auditStore.Close(ctx); err != nil {
 			logger.Error("audit store close error", "err", err)
+		}
+	}
+	if redisClient != nil {
+		if err := redisClient.Close(); err != nil {
+			logger.Error("redis client close error", "err", err)
 		}
 	}
 }

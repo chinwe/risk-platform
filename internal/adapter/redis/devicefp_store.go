@@ -13,51 +13,6 @@ import (
 
 const defaultDeviceFPProfileTTLSec = int64(30 * 24 * time.Hour / time.Second)
 
-const RedisDeviceFPUpsertLua = `
-local profKey = KEYS[1]
-local payload = ARGV[1]
-local devID = ARGV[2]
-local ttlSec = tonumber(ARGV[3]) or 2592000
-if ttlSec < 1 then
-  ttlSec = 1
-end
-redis.call('SET', profKey, payload)
-redis.call('EXPIRE', profKey, ttlSec)
-for i = 2, #KEYS do
-  redis.call('SET', KEYS[i], devID)
-  redis.call('EXPIRE', KEYS[i], ttlSec)
-end
-return 1
-`
-
-const RedisDeviceFPGetLua = `
-local val = redis.call('GET', KEYS[1])
-if not val then
-  return ''
-end
-return val
-`
-
-const RedisDeviceFPFindCandidatesLua = `
-local prefix = ARGV[1]
-local seen = {}
-local out = {}
-for i = 1, #KEYS do
-  local devID = redis.call('GET', KEYS[i])
-  if devID and devID ~= '' and not seen[devID] then
-    seen[devID] = true
-    local raw = redis.call('GET', prefix .. devID)
-    if raw and raw ~= '' then
-      out[#out + 1] = cjson.decode(raw)
-    end
-  end
-end
-if #out == 0 then
-  return '[]'
-end
-return cjson.encode(out)
-`
-
 var _ devicefp.Store = (*DeviceFPStore)(nil)
 
 type DeviceFPStore struct {
@@ -97,7 +52,13 @@ func (s *DeviceFPStore) UpsertProfile(ctx context.Context, p devicefp.DeviceProf
 	if err != nil {
 		return err
 	}
-	keys := []string{DeviceFPProfileKey(p.TenantID, p.DeviceID)}
+	ttl := s.profileTTLSec
+	if ttl <= 0 {
+		ttl = defaultDeviceFPProfileTTLSec
+	}
+	if err := redisSetEX(ctx, s.runner, DeviceFPProfileKey(p.TenantID, p.DeviceID), string(raw), ttl); err != nil {
+		return err
+	}
 	slots := []struct {
 		slot string
 		val  string
@@ -109,15 +70,12 @@ func (s *DeviceFPStore) UpsertProfile(ctx context.Context, p devicefp.DeviceProf
 	}
 	for _, sl := range slots {
 		if sl.val != "" {
-			keys = append(keys, DeviceFPSlotIndexKey(p.TenantID, sl.slot, sl.val))
+			if err := redisSAddExpire(ctx, s.runner, DeviceFPSlotIndexKey(p.TenantID, sl.slot, sl.val), p.DeviceID, ttl); err != nil {
+				return err
+			}
 		}
 	}
-	ttl := s.profileTTLSec
-	if ttl <= 0 {
-		ttl = defaultDeviceFPProfileTTLSec
-	}
-	_, err = s.runner.EvalInt(ctx, RedisDeviceFPUpsertLua, keys, string(raw), p.DeviceID, ttl)
-	return err
+	return nil
 }
 
 func (s *DeviceFPStore) GetProfile(ctx context.Context, tenantID, deviceID string) (devicefp.DeviceProfile, bool, error) {
@@ -129,8 +87,8 @@ func (s *DeviceFPStore) GetProfile(ctx context.Context, tenantID, deviceID strin
 		return devicefp.DeviceProfile{}, false, nil
 	}
 	key := DeviceFPProfileKey(tenantID, devID)
-	raw, err := s.runner.EvalString(ctx, RedisDeviceFPGetLua, []string{key})
-	if err != nil {
+	raw, ok, err := redisGet(ctx, s.runner, key)
+	if err != nil || !ok {
 		return devicefp.DeviceProfile{}, false, err
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -149,7 +107,7 @@ func (s *DeviceFPStore) FindCandidates(ctx context.Context, tenantID string, in 
 		return nil, errors.New("redis devicefp runner not configured")
 	}
 	t := devicefp.NormalizeTenant(tenantID)
-	var keys []string
+	var slotKeys []string
 	slots := []struct {
 		slot string
 		val  string
@@ -161,23 +119,52 @@ func (s *DeviceFPStore) FindCandidates(ctx context.Context, tenantID string, in 
 	}
 	for _, sl := range slots {
 		if sl.val != "" {
-			keys = append(keys, DeviceFPSlotIndexKey(t, sl.slot, sl.val))
+			slotKeys = append(slotKeys, DeviceFPSlotIndexKey(t, sl.slot, sl.val))
 		}
 	}
-	if len(keys) == 0 {
+	if len(slotKeys) == 0 {
 		return nil, nil
 	}
-	raw, err := s.runner.EvalString(ctx, RedisDeviceFPFindCandidatesLua, keys, DeviceFPProfilePrefix(t))
-	if err != nil {
-		return nil, err
+
+	var orderedIDs []string
+	idToSlots := make(map[string][]string)
+	for _, sk := range slotKeys {
+		members, err := redisSMembers(ctx, s.runner, sk)
+		if err != nil {
+			return nil, err
+		}
+		for _, devID := range members {
+			if _, exists := idToSlots[devID]; !exists {
+				orderedIDs = append(orderedIDs, devID)
+			}
+			idToSlots[devID] = append(idToSlots[devID], sk)
+		}
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
+	if len(orderedIDs) == 0 {
 		return nil, nil
 	}
+
 	var out []devicefp.DeviceProfile
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil, err
+	for _, devID := range orderedIDs {
+		raw, ok, err := redisGet(ctx, s.runner, DeviceFPProfileKey(t, devID))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			for _, sk := range idToSlots[devID] {
+				_ = redisSRem(ctx, s.runner, sk, devID)
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed[0] != '{' {
+			continue
+		}
+		var prof devicefp.DeviceProfile
+		if err := json.Unmarshal([]byte(trimmed), &prof); err != nil {
+			return nil, err
+		}
+		out = append(out, prof)
 	}
 	return out, nil
 }

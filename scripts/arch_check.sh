@@ -40,6 +40,7 @@ import re, sys
 allowed_direct = {
     "github.com/google/cel-go",
     "gopkg.in/yaml.v3",
+    "github.com/redis/rueidis",
 }
 content = open(sys.argv[1]).read()
 in_block = False
