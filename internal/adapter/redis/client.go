@@ -133,7 +133,7 @@ func (c *Client) Do(ctx context.Context, args ...string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := raw.Do(ctx, raw.B().Arbitrary(args[0]).Args(args[1:]...).Build())
+	res := raw.Do(ctx, buildRueidisCmd(raw, args))
 	if err := res.Error(); err != nil {
 		if rueidis.IsRedisNil(err) {
 			return nil, nil
@@ -335,4 +335,25 @@ func redisSRem(ctx context.Context, runner ScriptRunner, key string, members ...
 	args = append(args, members...)
 	_, err := redisDo(ctx, runner, args...)
 	return err
+}
+
+func buildRueidisCmd(raw rueidis.Client, args []string) rueidis.Completed {
+	cmd := strings.ToUpper(strings.TrimSpace(args[0]))
+	if len(args) >= 2 && isFirstArgKeyCommand(cmd) {
+		return raw.B().Arbitrary(args[0]).Keys(args[1]).Args(args[2:]...).Build()
+	}
+	return raw.B().Arbitrary(args[0]).Args(args[1:]...).Build()
+}
+
+func isFirstArgKeyCommand(cmd string) bool {
+	switch cmd {
+	case "GET", "SET", "SETEX", "SETNX", "DEL", "UNLINK", "EXISTS",
+		"EXPIRE", "PEXPIRE", "TTL", "PTTL", "INCR", "INCRBY", "DECR",
+		"SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD",
+		"HGET", "HSET", "HDEL", "HGETALL", "HMGET",
+		"PFADD", "PFCOUNT", "ZADD", "ZREM", "ZRANGE":
+		return true
+	default:
+		return false
+	}
 }
