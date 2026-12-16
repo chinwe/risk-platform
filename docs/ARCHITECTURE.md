@@ -473,6 +473,7 @@ sequenceDiagram
 | `TestE2E_AgentDelegationChainAndHITLApprovalClosedLoop` | AI Agent OBO 越权提权与 4 跳超限触发 `R-13` (`REJECT`)、合法衰减链敏感调用触发 `R-08` (`CHALLENGE`)、`POST /v1/agent/approvals` 建单、自审批 `403` 拦截、人工审批通过后同调用翻转 `PASS` 及 `risk_agent_gov_total` 指标断言 |
 | `TestE2E_RegistrationFunnelOTPAndCaptchaExemptionClosedLoop` | `auth.reg_sms_send` 无令牌触发 `R-14` (`REJECT`)、`auth.reg_email_send` 首发/首重发豁免/二次重发驱动 `R-15` (`CHALLENGE -> PASS -> CHALLENGE`)、双槽位宽限期旧码核销签发 `regStageToken`、IP 漂移拦截、5 次错码即焚（`429 otp_burned`）及 `risk_regfunnel_ops_total` 指标断言 |
 | `TestE2E_DeviceFingerprintFuzzyMergeAndCloneDetection` | `POST /v1/device/fingerprint/resolve` 基线建档、单盘更换模糊合并（`merged=true`、`auth.login` `PASS`）、单调计数器回滚（`counter_rollback`）与短窗多硬件锚点分叉（`hardware_fork`）触发 `R-16` (`REJECT`, `DEVICE_RISK`) 及 `risk_devicefp_ops_total` 指标断言 |
+| `TestE2E_VSaaSVideoSpaceGuardAndBulkSnoopingClosedLoop` | `video.live_view` 跨租户无授权触发 `R-17` (`REJECT`)、`POST /v1/space/grants` 签发临时 PRO 安装商授权后翻转 `PASS`、`privacyMaskOff` 缺 `privacy_control` 权限触发 `R-17` (`REJECT`)、`POST /v1/events/ingest` 20 台不同摄像头 HLL 触发 `R-18` (`CHALLENGE`) 而 `pro_installer` 走 `R-18-PRO` (`PASS`)、`POST /v1/space/grants/revoke` 即时吊销回落 `REJECT` 及 `risk_spaceguard_ops_total` 指标断言 |
 
 
 ### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
@@ -500,6 +501,12 @@ sequenceDiagram
 - **纯内核槽位加权模糊合并与克隆检测（`internal/devicefp`）**：`ScoreSimilarity` 对 `PopJKT`(50)、`SMBIOSHash`(20)、`DiskSNHash`(15)、`MachineGUIDHash`(15)、`GPUHash`(10) 计算加权相似度，默认合并阈值 `-devicefp-merge-threshold=0.70`（`DEVICEFP_MERGE_THRESHOLD`），支持单硬盘更换等良性升级无感合并至同一 `deviceId`；同时对同一 `PopJKT` 强制执行两类克隆分叉检测——单调计数器回滚（`counter_rollback`）与短窗（`-devicefp-fork-window=30m` / `DEVICEFP_FORK_WINDOW`）内 2 个及以上核心硬件锚点分叉（`hardware_fork`），触发后锁定 `CloneFlagged` 状态（默认 30m TTL）。
 - **Redis 原子 Lua 存储（`internal/adapter/redis/devicefp_store.go`）**：维护档案键 `risk:devfp:prof:{tenant}:{deviceID}` 与槽位倒排索引键 `risk:devfp:idx:{tenant}:{slot}:{value}`（`pop`/`smbios`/`disk`/`mguid`，TTL 30 天），通过原子 Lua 脚本完成档案读写与多槽位候选召回。
 - **规则与 HTTP 闭环**：新增 `R-16`（`DEVICE_CLONE_DETECTED`，`auth.login` 命中 `dev_clone_suspected == true` 短路 `REJECT`，`DEVICE_RISK`）；开放 `POST /v1/device/fingerprint/resolve` 与 `GET /v1/device/fingerprint/{id}`；`WindowFeatureProvider` 与 `redis.FeatureProvider` 实时读取 `payload.deviceId`/`payload.did`/`payload.deviceFingerprint` 调用 `Assess` 注入 `dev_clone_suspected` 与 `dev_fp_similarity`，并暴露 `risk_devicefp_ops_total` 指标。
+
+### VSaaS 视频面跨租户 Space 隔离与批量偷窥防御（`internal/spaceguard`, `internal/adapter/redis/space_grant_store.go`）
+
+- **纯内核跨租户 Space 隔离与临时 PRO 安装商授权（`internal/spaceguard`）**：`Manager` 与 `MemoryStore` 管理客户临时 PRO 安装商授权（`grant_*`，默认 TTL `-space-grant-ttl=2h` / `SPACE_GRANT_TTL`），在 `Assess` 中校验主体租户与 `targetTenantId` 是否跨租户、授权是否存在且未过期/未吊销、`granteeTenantId` 匹配、`scopes` 覆盖（`live_view` / `privacy_control`）以及 `allowedCameraSns` 白名单。
+- **Redis 原子 Lua 存储（`internal/adapter/redis/space_grant_store.go`）**：通过原子 Lua 脚本维护授权键 `risk:space:grant:{customerTenant}:{grantID}` 与索引键 `risk:space:grant:idx:{customerTenant}:{spaceID}:{granteeSubjectID}`，支持创建、查询、即时吊销与活跃授权检索。
+- **视频面 HLL 偷窥防御、规则与 HTTP 闭环**：在 `internal/feature/window_registry.go` 注册 `video.live_view` 10m 滑动窗口（`video_live_view_cnt_10m`）与 1m 分桶 10m HLL（`video_distinct_cam_uid_10m`，按 `operatorId`/`subjectId` 聚合不同 `cameraSn`）；新增 `R-17`（`SPACE_CROSS_TENANT_ACCESS_VIOLATION`，无有效授权短路 `REJECT`）、`R-18`（`VIDEO_BULK_CAMERA_SNOOPING`，`>= 15` 台不同摄像头或跨租户关闭隐私遮罩 `CHALLENGE`）及 `R-18-PRO`（`pro_installer` 租户层级将批量阈值提升至 `40`）；开放 `POST /v1/space/grants`、`POST /v1/space/grants/revoke`、`GET /v1/space/grants/{id}` 并暴露 `risk_spaceguard_ops_total` 指标。
 
 ### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
 
