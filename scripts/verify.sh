@@ -1005,6 +1005,69 @@ with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
 assert 'risk_regfunnel_ops_total{op="otp_issued"} 1' in metrics_txt, "missing risk_regfunnel_ops_total otp_issued"
 assert 'risk_regfunnel_ops_total{op="stage_issued"} 1' in metrics_txt, "missing risk_regfunnel_ops_total stage_issued"
 assert 'risk_regfunnel_ops_total{op="captcha_exempt"} 1' in metrics_txt, "missing risk_regfunnel_ops_total captcha_exempt"
+
+# Device fingerprint fuzzy merge & clone detection closed-loop gate
+st, dfp1 = req_json("/v1/device/fingerprint/resolve", {
+    "tenantId": "t_A",
+    "popJkt": "jkt-verify-1",
+    "smbiosHash": "smbios-v1",
+    "diskSnHash": "disk-v1",
+    "machineGuidHash": "mguid-v1",
+    "monotonicCounter": 10,
+})
+assert st == 200 and dfp1.get("deviceId") and dfp1.get("cloneSuspected") is False, f"expected clean baseline resolve, got {st} {dfp1}"
+dev_fp_id = dfp1["deviceId"]
+
+st, dfp2 = req_json("/v1/device/fingerprint/resolve", {
+    "tenantId": "t_A",
+    "popJkt": "jkt-verify-1",
+    "smbiosHash": "smbios-v1",
+    "diskSnHash": "disk-v2",
+    "machineGuidHash": "mguid-v1",
+    "monotonicCounter": 11,
+})
+assert st == 200 and dfp2.get("deviceId") == dev_fp_id and dfp2.get("merged") is True and dfp2.get("cloneSuspected") is False, f"expected fuzzy merge, got {st} {dfp2}"
+
+st, d_dfp_pass = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-devfp-pass",
+    "subjectType": "user",
+    "subjectId": "u_dfp_verify",
+    "tenantId": "t_A",
+    "action": "auth.login",
+    "eventType": "auth.login",
+    "sid": "sid-verify-dfp-1",
+    "payload": {"deviceId": dev_fp_id},
+    "features": {"asn_type": "broadband"},
+})
+assert st == 200 and d_dfp_pass["effect"] == "PASS", f"expected PASS after fuzzy merge, got {st} {d_dfp_pass}"
+
+st, dfp3 = req_json("/v1/device/fingerprint/resolve", {
+    "tenantId": "t_A",
+    "popJkt": "jkt-verify-1",
+    "smbiosHash": "smbios-v1",
+    "diskSnHash": "disk-v2",
+    "machineGuidHash": "mguid-v1",
+    "monotonicCounter": 5,
+})
+assert st == 200 and dfp3.get("cloneSuspected") is True and dfp3.get("cloneReason") == "counter_rollback", f"expected counter_rollback, got {st} {dfp3}"
+
+st, d_dfp_rej = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-devfp-rej",
+    "subjectType": "user",
+    "subjectId": "u_dfp_verify",
+    "tenantId": "t_A",
+    "action": "auth.login",
+    "eventType": "auth.login",
+    "sid": "sid-verify-dfp-2",
+    "payload": {"deviceId": dev_fp_id},
+    "features": {"asn_type": "broadband"},
+})
+assert st == 200 and d_dfp_rej["effect"] == "REJECT" and d_dfp_rej["reasonCategory"] == "DEVICE_RISK", f"expected R-16 REJECT, got {st} {d_dfp_rej}"
+
+with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
+    metrics_txt2 = resp.read().decode()
+assert 'risk_devicefp_ops_total{op="merged"} 1' in metrics_txt2, "missing risk_devicefp_ops_total merged"
+assert 'risk_devicefp_ops_total{op="clone_counter_rollback"} 1' in metrics_txt2, "missing risk_devicefp_ops_total clone_counter_rollback"
 PY
 
 kill -TERM "$SRV_PID" 2>/dev/null || true
