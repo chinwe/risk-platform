@@ -30,4 +30,6 @@ User-facing journeys verified against real compiled binaries:
 
 21. VSaaS video plane cross-tenant space isolation & bulk camera snooping defense (`vsaas-video-space-guard.md`): verifies `POST /v1/space/grants`, `POST /v1/space/grants/revoke`, `GET /v1/space/grants/{id}`, `R-17` cross-tenant `REJECT -> PASS -> REJECT` lifecycle, `privacyMaskOff` scope enforcement, `video.live_view` 10m HLL distinct camera snooping (`R-18` `CHALLENGE` at >=15 vs `R-18-PRO` `pro_installer` `PASS` at 20), and `risk_spaceguard_ops_total` metrics.
 
+22. K8s graceful shutdown Endpoints drain delay & Redis Cluster compatibility (`k8s-p0-redis-cluster-drain.md`): verifies `RESPClient` per-address TCP pooling, stale connection retry, `EVALSHA`/`NOSCRIPT` fallback, `MOVED`/`ASK` cluster routing, `{hash_tag}` slot safety & zero undeclared Lua keys (`cluster_safety_test.go`), and `-shutdown-drain-delay` (`SIGTERM` -> `/readyz=503`, `/healthz=200` during drain, clean exit).
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

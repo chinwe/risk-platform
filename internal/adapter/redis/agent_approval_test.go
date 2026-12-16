@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,33 +13,29 @@ import (
 )
 
 func TestAgentApprovalStoreLifecycleOverRESP(t *testing.T) {
-	var kvMu sync.Mutex
-	kv := make(map[string]string)
-
 	srv := startMockRESPServer(t, "hitl-secret", 0)
 	srv.mu.Lock()
 	srv.evalRESP = func(script string, keys, args []string) string {
-		kvMu.Lock()
-		defer kvMu.Unlock()
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
 		key := ""
 		if len(keys) > 0 {
 			key = keys[0]
 		}
 		switch script {
 		case RedisAgentHITLPutLua:
-			kv[key] = args[0]
-			if len(args) >= 4 && args[2] != "" && args[3] != "" {
-				kv[args[2]] = args[3]
+			srv.kv[key] = args[0]
+			if len(keys) >= 2 && keys[1] != "" && len(args) >= 3 && args[2] != "" {
+				set := srv.sets[keys[1]]
+				if set == nil {
+					set = make(map[string]struct{})
+					srv.sets[keys[1]] = set
+				}
+				set[args[2]] = struct{}{}
 			}
 			return ":1\r\n"
-		case RedisAgentHITLGetLua:
-			val, ok := kv[key]
-			if !ok {
-				return "$0\r\n\r\n"
-			}
-			return fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)
 		case RedisAgentHITLTransitionLua:
-			raw, ok := kv[key]
+			raw, ok := srv.kv[key]
 			if !ok {
 				return "$9\r\nNOT_FOUND\r\n"
 			}
@@ -62,22 +57,8 @@ func TestAgentApprovalStoreLifecycleOverRESP(t *testing.T) {
 				a.Reason = args[2]
 			}
 			updated, _ := json.Marshal(a)
-			kv[key] = string(updated)
-			if a.Status == agentgov.StatusApproved {
-				idxKey := args[4] + a.TenantID + ":" + a.SubjectID + ":" + a.ToolName + ":" + a.ArgsHash
-				kv[idxKey] = a.ApprovalID
-			}
+			srv.kv[key] = string(updated)
 			return fmt.Sprintf("$%d\r\n%s\r\n", len(updated), updated)
-		case RedisAgentHITLFindApprovedLua:
-			id, ok := kv[key]
-			if !ok || id == "" {
-				return "$0\r\n\r\n"
-			}
-			rec, ok := kv[args[0]+id]
-			if !ok {
-				return "$0\r\n\r\n"
-			}
-			return fmt.Sprintf("$%d\r\n%s\r\n", len(rec), rec)
 		default:
 			return "-ERR unexpected script\r\n"
 		}

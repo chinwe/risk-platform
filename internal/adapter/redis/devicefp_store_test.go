@@ -2,10 +2,7 @@ package redis
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,60 +10,7 @@ import (
 )
 
 func TestDeviceFPStoreLifecycleOverRESP(t *testing.T) {
-	var kvMu sync.Mutex
-	kv := make(map[string]string)
-
 	srv := startMockRESPServer(t, "devfp-secret", 0)
-	srv.mu.Lock()
-	srv.evalRESP = func(script string, keys, args []string) string {
-		kvMu.Lock()
-		defer kvMu.Unlock()
-		switch script {
-		case RedisDeviceFPUpsertLua:
-			if len(keys) < 1 || len(args) < 2 {
-				return "-ERR bad args\r\n"
-			}
-			kv[keys[0]] = args[0]
-			for _, idxKey := range keys[1:] {
-				kv[idxKey] = args[1]
-			}
-			return ":1\r\n"
-		case RedisDeviceFPGetLua:
-			val, ok := kv[keys[0]]
-			if !ok {
-				return "$0\r\n\r\n"
-			}
-			return fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)
-		case RedisDeviceFPFindCandidatesLua:
-			prefix := args[0]
-			seen := make(map[string]struct{})
-			var out []devicefp.DeviceProfile
-			for _, idxKey := range keys {
-				devID, ok := kv[idxKey]
-				if !ok || devID == "" {
-					continue
-				}
-				if _, dup := seen[devID]; dup {
-					continue
-				}
-				seen[devID] = struct{}{}
-				if raw, exists := kv[prefix+devID]; exists && raw != "" {
-					var p devicefp.DeviceProfile
-					if err := json.Unmarshal([]byte(raw), &p); err == nil {
-						out = append(out, p)
-					}
-				}
-			}
-			b, _ := json.Marshal(out)
-			if len(out) == 0 {
-				b = []byte("[]")
-			}
-			return fmt.Sprintf("$%d\r\n%s\r\n", len(b), string(b))
-		default:
-			return "-ERR unexpected script\r\n"
-		}
-	}
-	srv.mu.Unlock()
 	defer srv.Close()
 
 	client := NewRESPClient(srv.Addr(), "devfp-secret", 500*time.Millisecond)

@@ -26,40 +26,12 @@ end
 redis.call('SET', grantKey, payload)
 redis.call('EXPIRE', grantKey, ttlSec)
 
-local ids = {}
-local rawIdx = redis.call('GET', idxKey)
-if rawIdx and rawIdx ~= '' then
-  local ok, decoded = pcall(cjson.decode, rawIdx)
-  if ok and type(decoded) == 'table' then
-    ids = decoded
-  end
-end
-
-local found = false
-for _, existing in ipairs(ids) do
-  if existing == grantID then
-    found = true
-    break
-  end
-end
-if not found then
-  ids[#ids + 1] = grantID
-end
-
-redis.call('SET', idxKey, cjson.encode(ids))
+redis.call('SADD', idxKey, grantID)
 local curTTL = redis.call('TTL', idxKey)
 if curTTL < ttlSec then
   redis.call('EXPIRE', idxKey, ttlSec)
 end
 return 1
-`
-
-const RedisSpaceGrantGetLua = `
-local val = redis.call('GET', KEYS[1])
-if not val then
-  return ''
-end
-return val
 `
 
 const RedisSpaceGrantRevokeLua = `
@@ -87,39 +59,6 @@ end
 return raw
 `
 
-const RedisSpaceGrantFindActiveLua = `
-local idxKey = KEYS[1]
-local prefix = ARGV[1]
-local nowSec = tonumber(ARGV[2]) or 0
-
-local rawIdx = redis.call('GET', idxKey)
-if not rawIdx or rawIdx == '' then
-  return '[]'
-end
-local ok, ids = pcall(cjson.decode, rawIdx)
-if not ok or type(ids) ~= 'table' then
-  return '[]'
-end
-
-local out = {}
-for _, gid in ipairs(ids) do
-  local raw = redis.call('GET', prefix .. gid)
-  if raw and raw ~= '' then
-    local gok, g = pcall(cjson.decode, raw)
-    if gok and type(g) == 'table' then
-      local exp = tonumber(g.expiresAt) or 0
-      if not g.revoked and exp > nowSec then
-        out[#out + 1] = g
-      end
-    end
-  end
-end
-if #out == 0 then
-  return '[]'
-end
-return cjson.encode(out)
-`
-
 var _ spaceguard.Store = (*SpaceGrantStore)(nil)
 
 type SpaceGrantStore struct {
@@ -131,7 +70,7 @@ func NewSpaceGrantStore(runner ScriptRunner) *SpaceGrantStore {
 }
 
 func SpaceGrantPrefix(customerTenantID string) string {
-	return fmt.Sprintf("risk:space:grant:%s:", spaceguard.NormalizeTenant(customerTenantID))
+	return fmt.Sprintf("risk:space:grant:{%s}:", spaceguard.NormalizeTenant(customerTenantID))
 }
 
 func SpaceGrantKey(customerTenantID, grantID string) string {
@@ -140,7 +79,7 @@ func SpaceGrantKey(customerTenantID, grantID string) string {
 
 func SpaceGrantIndexKey(customerTenantID, spaceID, granteeSubjectID string) string {
 	return fmt.Sprintf(
-		"risk:space:grant:idx:%s:%s:%s",
+		"risk:space:grant:idx:{%s}:%s:%s",
 		spaceguard.NormalizeTenant(customerTenantID),
 		strings.TrimSpace(spaceID),
 		strings.TrimSpace(granteeSubjectID),
@@ -182,8 +121,8 @@ func (s *SpaceGrantStore) GetGrant(ctx context.Context, customerTenantID, grantI
 	if gid == "" {
 		return spaceguard.InstallerGrant{}, false, nil
 	}
-	raw, err := s.runner.EvalString(ctx, RedisSpaceGrantGetLua, []string{SpaceGrantKey(customerTenantID, gid)})
-	if err != nil {
+	raw, ok, err := redisGet(ctx, s.runner, SpaceGrantKey(customerTenantID, gid))
+	if err != nil || !ok {
 		return spaceguard.InstallerGrant{}, false, err
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -230,17 +169,38 @@ func (s *SpaceGrantStore) FindActiveGrants(ctx context.Context, customerTenantID
 		return nil, nil
 	}
 	idxKey := SpaceGrantIndexKey(customerTenantID, sp, sub)
-	raw, err := s.runner.EvalString(ctx, RedisSpaceGrantFindActiveLua, []string{idxKey}, SpaceGrantPrefix(customerTenantID), nowSec)
-	if err != nil {
+	ids, err := redisSMembers(ctx, s.runner, idxKey)
+	if err != nil || len(ids) == 0 {
 		return nil, err
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
-		return nil, nil
 	}
 	var out []spaceguard.InstallerGrant
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil, err
+	var stale []string
+	for _, gid := range ids {
+		raw, ok, err := redisGet(ctx, s.runner, SpaceGrantKey(customerTenantID, gid))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			stale = append(stale, gid)
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed[0] != '{' {
+			stale = append(stale, gid)
+			continue
+		}
+		var g spaceguard.InstallerGrant
+		if err := json.Unmarshal([]byte(trimmed), &g); err != nil {
+			return nil, err
+		}
+		if g.Revoked || g.ExpiresAt <= nowSec {
+			stale = append(stale, gid)
+			continue
+		}
+		out = append(out, g)
+	}
+	if len(stale) > 0 {
+		_ = redisSRem(ctx, s.runner, idxKey, stale...)
 	}
 	return out, nil
 }

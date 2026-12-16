@@ -3,6 +3,8 @@ package redis
 import (
 	"bufio"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +33,10 @@ type mockRESPServer struct {
 	lastKey  string
 	lastArgs []string
 	evalRESP func(script string, keys, args []string) string
+	scripts  map[string]string
+	kv       map[string]string
+	sets     map[string]map[string]struct{}
+	conns    map[net.Conn]struct{}
 	wg       sync.WaitGroup
 }
 
@@ -43,6 +49,10 @@ func startMockRESPServer(t *testing.T, password string, evalVal int64) *mockRESP
 	s := &mockRESPServer{
 		ln:       ln,
 		password: password,
+		scripts:  make(map[string]string),
+		kv:       make(map[string]string),
+		sets:     make(map[string]map[string]struct{}),
+		conns:    make(map[net.Conn]struct{}),
 	}
 	s.evalVal.Store(evalVal)
 	s.wg.Add(1)
@@ -53,10 +63,18 @@ func startMockRESPServer(t *testing.T, password string, evalVal int64) *mockRESP
 			if err != nil {
 				return
 			}
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.mu.Unlock()
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
-				defer c.Close()
+				defer func() {
+					s.mu.Lock()
+					delete(s.conns, c)
+					s.mu.Unlock()
+					_ = c.Close()
+				}()
 				s.handleConn(c)
 			}(conn)
 		}
@@ -66,6 +84,11 @@ func startMockRESPServer(t *testing.T, password string, evalVal int64) *mockRESP
 
 func (s *mockRESPServer) Close() {
 	_ = s.ln.Close()
+	s.mu.Lock()
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
 }
 
@@ -102,10 +125,119 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 				s.pingCnt.Add(1)
 				_, _ = w.WriteString("+PONG\r\n")
 			}
-		case "EVAL":
+		case "GET":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				val, ok := s.kv[args[1]]
+				s.mu.Unlock()
+				if !ok {
+					_, _ = w.WriteString("$-1\r\n")
+				} else {
+					_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(val), val)
+				}
+			}
+		case "SET":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				s.kv[args[1]] = args[2]
+				s.mu.Unlock()
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "EXPIRE":
 			if !authed {
 				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
 			} else {
+				_, _ = w.WriteString(":1\r\n")
+			}
+		case "SADD":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				set := s.sets[args[1]]
+				if set == nil {
+					set = make(map[string]struct{})
+					s.sets[args[1]] = set
+				}
+				var added int
+				for _, m := range args[2:] {
+					if _, exists := set[m]; !exists {
+						set[m] = struct{}{}
+						added++
+					}
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", added)
+			}
+		case "SMEMBERS":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				set := s.sets[args[1]]
+				members := make([]string, 0, len(set))
+				for m := range set {
+					members = append(members, m)
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, "*%d\r\n", len(members))
+				for _, m := range members {
+					_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(m), m)
+				}
+			}
+		case "SREM":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				set := s.sets[args[1]]
+				var removed int
+				for _, m := range args[2:] {
+					if _, exists := set[m]; exists {
+						delete(set, m)
+						removed++
+					}
+				}
+				s.mu.Unlock()
+				_, _ = fmt.Fprintf(w, ":%d\r\n", removed)
+			}
+		case "EVAL", "EVALSHA":
+			if !authed {
+				_, _ = w.WriteString("-NOAUTH Authentication required\r\n")
+			} else if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				script := args[1]
+				if cmd == "EVALSHA" {
+					s.mu.Lock()
+					cached, ok := s.scripts[strings.ToLower(args[1])]
+					s.mu.Unlock()
+					if !ok {
+						_, _ = w.WriteString("-NOSCRIPT No matching script. Please use EVAL.\r\n")
+						break
+					}
+					script = cached
+				} else {
+					sum := sha1.Sum([]byte(script))
+					sha := hex.EncodeToString(sum[:])
+					s.mu.Lock()
+					s.scripts[sha] = script
+					s.mu.Unlock()
+				}
 				s.evalCnt.Add(1)
 				s.mu.Lock()
 				if len(args) >= 4 {
@@ -114,14 +246,14 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 				}
 				evalFn := s.evalRESP
 				s.mu.Unlock()
-				if evalFn != nil && len(args) >= 3 {
+				if evalFn != nil {
 					numKeys, _ := strconv.Atoi(args[2])
 					var keys, evalArgs []string
 					if 3+numKeys <= len(args) {
 						keys = args[3 : 3+numKeys]
 						evalArgs = args[3+numKeys:]
 					}
-					_, _ = w.WriteString(evalFn(args[1], keys, evalArgs))
+					_, _ = w.WriteString(evalFn(script, keys, evalArgs))
 				} else {
 					_, _ = fmt.Fprintf(w, ":%d\r\n", s.evalVal.Load())
 				}

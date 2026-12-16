@@ -8,7 +8,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -330,6 +332,9 @@ type fakeRESPServer struct {
 	password string
 	failMode atomic.Bool
 	evalVal  atomic.Int64
+	mu       sync.Mutex
+	scripts  map[string]string
+	conns    map[net.Conn]struct{}
 	wg       sync.WaitGroup
 }
 
@@ -339,7 +344,12 @@ func startFakeRESPServer(t *testing.T, password string, defaultEvalVal int64) *f
 	if err != nil {
 		t.Fatalf("listen fake redis: %v", err)
 	}
-	s := &fakeRESPServer{ln: ln, password: password}
+	s := &fakeRESPServer{
+		ln:       ln,
+		password: password,
+		scripts:  make(map[string]string),
+		conns:    make(map[net.Conn]struct{}),
+	}
 	s.evalVal.Store(defaultEvalVal)
 
 	s.wg.Add(1)
@@ -350,10 +360,18 @@ func startFakeRESPServer(t *testing.T, password string, defaultEvalVal int64) *f
 			if err != nil {
 				return
 			}
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.mu.Unlock()
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
-				defer c.Close()
+				defer func() {
+					s.mu.Lock()
+					delete(s.conns, c)
+					s.mu.Unlock()
+					_ = c.Close()
+				}()
 				s.serveConn(c)
 			}(conn)
 		}
@@ -361,6 +379,11 @@ func startFakeRESPServer(t *testing.T, password string, defaultEvalVal int64) *f
 
 	t.Cleanup(func() {
 		_ = ln.Close()
+		s.mu.Lock()
+		for c := range s.conns {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
 		s.wg.Wait()
 	})
 	return s
@@ -392,10 +415,27 @@ func (s *fakeRESPServer) serveConn(c net.Conn) {
 			} else {
 				_, _ = w.WriteString("+PONG\r\n")
 			}
-		case "EVAL":
+		case "EVAL", "EVALSHA":
 			if s.failMode.Load() {
 				_, _ = w.WriteString("-ERR injected redis failure\r\n")
+			} else if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
 			} else {
+				if cmd == "EVALSHA" {
+					s.mu.Lock()
+					_, ok := s.scripts[strings.ToLower(args[1])]
+					s.mu.Unlock()
+					if !ok {
+						_, _ = w.WriteString("-NOSCRIPT No matching script. Please use EVAL.\r\n")
+						break
+					}
+				} else {
+					sum := sha1.Sum([]byte(args[1]))
+					sha := hex.EncodeToString(sum[:])
+					s.mu.Lock()
+					s.scripts[sha] = args[1]
+					s.mu.Unlock()
+				}
 				val := s.evalVal.Load()
 				if len(args) >= 4 {
 					key := args[3]
@@ -1372,6 +1412,8 @@ type statefulRESPServer struct {
 	counters map[string]int64
 	leases   map[string]degradeLeaseEntry
 	incrs    []int64
+	scripts  map[string]string
+	conns    map[net.Conn]struct{}
 	wg       sync.WaitGroup
 }
 
@@ -1385,6 +1427,8 @@ func startStatefulRESPServer(t *testing.T) *statefulRESPServer {
 		ln:       ln,
 		counters: make(map[string]int64),
 		leases:   make(map[string]degradeLeaseEntry),
+		scripts:  make(map[string]string),
+		conns:    make(map[net.Conn]struct{}),
 	}
 	s.wg.Add(1)
 	go func() {
@@ -1394,16 +1438,29 @@ func startStatefulRESPServer(t *testing.T) *statefulRESPServer {
 			if err != nil {
 				return
 			}
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.mu.Unlock()
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
-				defer c.Close()
+				defer func() {
+					s.mu.Lock()
+					delete(s.conns, c)
+					s.mu.Unlock()
+					_ = c.Close()
+				}()
 				s.serveConn(c)
 			}(conn)
 		}
 	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
+		s.mu.Lock()
+		for c := range s.conns {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
 		s.wg.Wait()
 	})
 	return s
@@ -1425,7 +1482,26 @@ func (s *statefulRESPServer) serveConn(c net.Conn) {
 		switch cmd {
 		case "PING":
 			_, _ = w.WriteString("+PONG\r\n")
-		case "EVAL":
+		case "EVAL", "EVALSHA":
+			if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+				break
+			}
+			if cmd == "EVALSHA" {
+				s.mu.Lock()
+				_, ok := s.scripts[strings.ToLower(args[1])]
+				s.mu.Unlock()
+				if !ok {
+					_, _ = w.WriteString("-NOSCRIPT No matching script. Please use EVAL.\r\n")
+					break
+				}
+			} else {
+				sum := sha1.Sum([]byte(args[1]))
+				sha := hex.EncodeToString(sum[:])
+				s.mu.Lock()
+				s.scripts[sha] = args[1]
+				s.mu.Unlock()
+			}
 			var val int64
 			if len(args) >= 8 && args[3] == "risk:degrade:leases" {
 				memberID := args[4]
@@ -2016,6 +2092,8 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 	var mu sync.Mutex
 	counters := make(map[string]int64)
 	hllSets := make(map[string]map[string]struct{})
+	scripts := make(map[string]string)
+	conns := make(map[net.Conn]struct{})
 	var wg sync.WaitGroup
 
 	wg.Add(1)
@@ -2026,10 +2104,18 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 			if err != nil {
 				return
 			}
+			mu.Lock()
+			conns[conn] = struct{}{}
+			mu.Unlock()
 			wg.Add(1)
 			go func(c net.Conn) {
 				defer wg.Done()
-				defer c.Close()
+				defer func() {
+					mu.Lock()
+					delete(conns, c)
+					mu.Unlock()
+					_ = c.Close()
+				}()
 				r := bufio.NewReader(c)
 				w := bufio.NewWriter(c)
 				for {
@@ -2040,15 +2126,32 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 					if len(args) == 0 {
 						continue
 					}
-					switch strings.ToUpper(args[0]) {
+					cmd := strings.ToUpper(args[0])
+					switch cmd {
 					case "PING":
 						_, _ = w.WriteString("+PONG\r\n")
-					case "EVAL":
+					case "EVAL", "EVALSHA":
 						if len(args) < 3 {
 							_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
 							break
 						}
 						script := args[1]
+						if cmd == "EVALSHA" {
+							mu.Lock()
+							cached, ok := scripts[strings.ToLower(args[1])]
+							mu.Unlock()
+							if !ok {
+								_, _ = w.WriteString("-NOSCRIPT No matching script. Please use EVAL.\r\n")
+								break
+							}
+							script = cached
+						} else {
+							sum := sha1.Sum([]byte(script))
+							sha := hex.EncodeToString(sum[:])
+							mu.Lock()
+							scripts[sha] = script
+							mu.Unlock()
+						}
 						numKeys, _ := strconv.Atoi(args[2])
 						keys := args[3 : 3+numKeys]
 						scriptArgs := args[3+numKeys:]
@@ -2100,6 +2203,11 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
+		mu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
 		wg.Wait()
 	}
 }
@@ -3263,6 +3371,57 @@ func TestE2E_VSaaSVideoSpaceGuardAndBulkSnoopingClosedLoop(t *testing.T) {
 		if !strings.Contains(metricsText, needle) {
 			t.Fatalf("expected metric %q in /metrics:\n%s", needle, metricsText)
 		}
+	}
+}
+
+func TestE2EGracefulShutdownEndpointsDrainDelay(t *testing.T) {
+	srv := startRiskService(t, "-shutdown-drain-delay=600ms")
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	sigTime := time.Now()
+	if err := srv.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+
+	var got503 bool
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(srv.base + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				got503 = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !got503 {
+		t.Fatalf("expected /readyz to return 503 during drain window:\n%s", srv.logOutput())
+	}
+
+	hResp, err := client.Get(srv.base + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz during drain window failed: %v", err)
+	}
+	_ = hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /healthz=200 during drain window, got %d", hResp.StatusCode)
+	}
+
+	select {
+	case exitErr := <-srv.exited:
+		if exitErr != nil {
+			t.Fatalf("risk-service clean exit failed: %v\n%s", exitErr, srv.logOutput())
+		}
+	case <-time.After(5 * time.Second):
+		_ = srv.cmd.Process.Kill()
+		t.Fatalf("risk-service did not exit within 5s:\n%s", srv.logOutput())
+	}
+	srv.cmd = nil
+
+	if elapsed := time.Since(sigTime); elapsed < 550*time.Millisecond {
+		t.Fatalf("expected exit after >=550ms drain delay, exited in %v", elapsed)
 	}
 }
 

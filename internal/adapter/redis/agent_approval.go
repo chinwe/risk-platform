@@ -15,27 +15,20 @@ const RedisAgentHITLPutLua = `
 local key = KEYS[1]
 local payload = ARGV[1]
 local ttlSec = tonumber(ARGV[2]) or 300
-local idxKey = ARGV[3]
-local approvalId = ARGV[4]
+local approvalId = ARGV[3]
 if ttlSec <= 0 then
   return 0
 end
 redis.call('SET', key, payload)
 redis.call('EXPIRE', key, ttlSec)
-if idxKey and idxKey ~= '' and approvalId and approvalId ~= '' then
-  redis.call('SET', idxKey, approvalId)
-  redis.call('EXPIRE', idxKey, ttlSec)
+if KEYS[2] and KEYS[2] ~= '' and approvalId and approvalId ~= '' then
+  redis.call('SADD', KEYS[2], approvalId)
+  local curTTL = redis.call('TTL', KEYS[2])
+  if curTTL < ttlSec then
+    redis.call('EXPIRE', KEYS[2], ttlSec)
+  end
 end
 return 1
-`
-
-const RedisAgentHITLGetLua = `
-local key = KEYS[1]
-local existing = redis.call('GET', key)
-if not existing then
-  return ''
-end
-return existing
 `
 
 const RedisAgentHITLTransitionLua = `
@@ -44,7 +37,6 @@ local toStatus = ARGV[1]
 local approverId = ARGV[2]
 local reason = ARGV[3]
 local nowSec = tonumber(ARGV[4]) or 0
-local idxPrefix = ARGV[5]
 
 local existing = redis.call('GET', key)
 if not existing then
@@ -76,32 +68,7 @@ end
 
 redis.call('SET', key, updated)
 redis.call('EXPIRE', key, ttlSec)
-
-if toStatus == 'APPROVED' then
-  local tenant = obj.tenantId or 'default'
-  local subject = obj.subjectId or ''
-  local tool = obj.toolName or ''
-  local argsHash = obj.argsHash or ''
-  local idxKey = idxPrefix .. tenant .. ':' .. subject .. ':' .. tool .. ':' .. argsHash
-  redis.call('SET', idxKey, obj.approvalId or '')
-  redis.call('EXPIRE', idxKey, ttlSec)
-end
-
 return updated
-`
-
-const RedisAgentHITLFindApprovedLua = `
-local idxKey = KEYS[1]
-local keyPrefix = ARGV[1]
-local approvalId = redis.call('GET', idxKey)
-if not approvalId or approvalId == '' then
-  return ''
-end
-local rec = redis.call('GET', keyPrefix .. approvalId)
-if not rec then
-  return ''
-end
-return rec
 `
 
 type AgentApprovalStore struct {
@@ -117,12 +84,12 @@ func NewAgentApprovalStore(runner ScriptRunner) *AgentApprovalStore {
 }
 
 func AgentHITLKey(tenantID, approvalID string) string {
-	return fmt.Sprintf("risk:agent:hitl:%s:%s", agentgov.NormalizeTenant(tenantID), strings.TrimSpace(approvalID))
+	return fmt.Sprintf("risk:agent:hitl:{%s}:%s", agentgov.NormalizeTenant(tenantID), strings.TrimSpace(approvalID))
 }
 
 func AgentHITLIndexKey(tenantID, subjectID, toolName, argsHash string) string {
 	return fmt.Sprintf(
-		"risk:agent:hitl:idx:%s:%s:%s:%s",
+		"risk:agent:hitl:idx:{%s}:%s:%s:%s",
 		agentgov.NormalizeTenant(tenantID),
 		strings.TrimSpace(subjectID),
 		strings.TrimSpace(toolName),
@@ -151,12 +118,11 @@ func (s *AgentApprovalStore) PutApproval(ctx context.Context, a agentgov.Approva
 	if ttlSec <= 0 {
 		ttlSec = 1
 	}
-	key := AgentHITLKey(a.TenantID, a.ApprovalID)
-	idxKey := ""
+	keys := []string{AgentHITLKey(a.TenantID, a.ApprovalID)}
 	if a.Status == agentgov.StatusApproved {
-		idxKey = AgentHITLIndexKey(a.TenantID, a.SubjectID, a.ToolName, a.ArgsHash)
+		keys = append(keys, AgentHITLIndexKey(a.TenantID, a.SubjectID, a.ToolName, a.ArgsHash))
 	}
-	_, err = s.runner.EvalInt(ctx, RedisAgentHITLPutLua, []string{key}, string(raw), ttlSec, idxKey, a.ApprovalID)
+	_, err = s.runner.EvalInt(ctx, RedisAgentHITLPutLua, keys, string(raw), ttlSec, a.ApprovalID)
 	return err
 }
 
@@ -168,8 +134,8 @@ func (s *AgentApprovalStore) GetApproval(ctx context.Context, tenantID, approval
 		return agentgov.Approval{}, false, nil
 	}
 	key := AgentHITLKey(tenantID, approvalID)
-	raw, err := s.runner.EvalString(ctx, RedisAgentHITLGetLua, []string{key})
-	if err != nil {
+	raw, ok, err := redisGet(ctx, s.runner, key)
+	if err != nil || !ok {
 		return agentgov.Approval{}, false, err
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -197,7 +163,7 @@ func (s *AgentApprovalStore) TransitionApproval(ctx context.Context, tenantID, a
 		nowSec = s.nowFunc().Unix()
 	}
 	key := AgentHITLKey(tenantID, approvalID)
-	raw, err := s.runner.EvalString(ctx, RedisAgentHITLTransitionLua, []string{key}, string(to), strings.TrimSpace(approverID), strings.TrimSpace(reason), nowSec, "risk:agent:hitl:idx:")
+	raw, err := s.runner.EvalString(ctx, RedisAgentHITLTransitionLua, []string{key}, string(to), strings.TrimSpace(approverID), strings.TrimSpace(reason), nowSec)
 	if err != nil {
 		return agentgov.Approval{}, err
 	}
@@ -217,6 +183,16 @@ func (s *AgentApprovalStore) TransitionApproval(ctx context.Context, tenantID, a
 	if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
 		return agentgov.Approval{}, err
 	}
+	if a.Status == agentgov.StatusApproved {
+		ttlSec := a.ExpiresAt - nowSec
+		if ttlSec < 1 {
+			ttlSec = 1
+		}
+		idxKey := AgentHITLIndexKey(a.TenantID, a.SubjectID, a.ToolName, a.ArgsHash)
+		if err := redisSAddExpire(ctx, s.runner, idxKey, a.ApprovalID, ttlSec); err != nil {
+			return agentgov.Approval{}, err
+		}
+	}
 	return a, nil
 }
 
@@ -231,21 +207,41 @@ func (s *AgentApprovalStore) FindApproved(ctx context.Context, tenantID, subject
 		nowSec = s.nowFunc().Unix()
 	}
 	idxKey := AgentHITLIndexKey(tenantID, subjectID, toolName, argsHash)
-	keyPrefix := fmt.Sprintf("risk:agent:hitl:%s:", agentgov.NormalizeTenant(tenantID))
-	raw, err := s.runner.EvalString(ctx, RedisAgentHITLFindApprovedLua, []string{idxKey}, keyPrefix)
-	if err != nil {
+	ids, err := redisSMembers(ctx, s.runner, idxKey)
+	if err != nil || len(ids) == 0 {
 		return agentgov.Approval{}, false, err
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed[0] != '{' {
-		return agentgov.Approval{}, false, nil
+
+	var stale []string
+	for _, id := range ids {
+		raw, ok, err := redisGet(ctx, s.runner, AgentHITLKey(tenantID, id))
+		if err != nil {
+			return agentgov.Approval{}, false, err
+		}
+		if !ok {
+			stale = append(stale, id)
+			continue
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed[0] != '{' {
+			stale = append(stale, id)
+			continue
+		}
+		var a agentgov.Approval
+		if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+			return agentgov.Approval{}, false, err
+		}
+		if a.Status != agentgov.StatusApproved || a.ExpiresAt <= nowSec {
+			stale = append(stale, id)
+			continue
+		}
+		if len(stale) > 0 {
+			_ = redisSRem(ctx, s.runner, idxKey, stale...)
+		}
+		return a, true, nil
 	}
-	var a agentgov.Approval
-	if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
-		return agentgov.Approval{}, false, err
+	if len(stale) > 0 {
+		_ = redisSRem(ctx, s.runner, idxKey, stale...)
 	}
-	if a.Status != agentgov.StatusApproved || a.ExpiresAt <= nowSec {
-		return agentgov.Approval{}, false, nil
-	}
-	return a, true, nil
+	return agentgov.Approval{}, false, nil
 }

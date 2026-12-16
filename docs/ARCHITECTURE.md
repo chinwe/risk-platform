@@ -393,6 +393,7 @@ sequenceDiagram
 | `-degrade-lease-ttl` | `DEGRADE_LEASE_TTL` | `10s` | Redis 分布式降级租约存活时间（必须 `> 0`） |
 | `-ingest-max-inflight` | `INGEST_MAX_INFLIGHT` | `64` | 事件摄入最大并发在途写入数（必须 `> 0`，满载返回 `429`） |
 | `-audit-jsonl` | `AUDIT_JSONL` | `""` | 异步 JSONL 决策审计落盘路径 |
+| `-shutdown-drain-delay` | `SHUTDOWN_DRAIN_DELAY` | `0s` | `SIGTERM` 将 `/readyz` 置为 `503` 后等待 K8s Endpoints 摘除的排空延迟 |
 
 #### `cmd/risk-replay`
 
@@ -474,6 +475,7 @@ sequenceDiagram
 | `TestE2E_RegistrationFunnelOTPAndCaptchaExemptionClosedLoop` | `auth.reg_sms_send` 无令牌触发 `R-14` (`REJECT`)、`auth.reg_email_send` 首发/首重发豁免/二次重发驱动 `R-15` (`CHALLENGE -> PASS -> CHALLENGE`)、双槽位宽限期旧码核销签发 `regStageToken`、IP 漂移拦截、5 次错码即焚（`429 otp_burned`）及 `risk_regfunnel_ops_total` 指标断言 |
 | `TestE2E_DeviceFingerprintFuzzyMergeAndCloneDetection` | `POST /v1/device/fingerprint/resolve` 基线建档、单盘更换模糊合并（`merged=true`、`auth.login` `PASS`）、单调计数器回滚（`counter_rollback`）与短窗多硬件锚点分叉（`hardware_fork`）触发 `R-16` (`REJECT`, `DEVICE_RISK`) 及 `risk_devicefp_ops_total` 指标断言 |
 | `TestE2E_VSaaSVideoSpaceGuardAndBulkSnoopingClosedLoop` | `video.live_view` 跨租户无授权触发 `R-17` (`REJECT`)、`POST /v1/space/grants` 签发临时 PRO 安装商授权后翻转 `PASS`、`privacyMaskOff` 缺 `privacy_control` 权限触发 `R-17` (`REJECT`)、`POST /v1/events/ingest` 20 台不同摄像头 HLL 触发 `R-18` (`CHALLENGE`) 而 `pro_installer` 走 `R-18-PRO` (`PASS`)、`POST /v1/space/grants/revoke` 即时吊销回落 `REJECT` 及 `risk_spaceguard_ops_total` 指标断言 |
+| `TestE2EGracefulShutdownEndpointsDrainDelay` | `-shutdown-drain-delay=600ms` 下发送 `SIGTERM`，验证 `/readyz` 立即返回 `503`、`/healthz` 在排空窗口内保持 `200`，并在延迟结束后进程以 `0` 状态码优雅退出 |
 
 
 ### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
@@ -486,7 +488,7 @@ sequenceDiagram
 
 - **纯内核 OBO 委托链校验（`internal/agentgov`）**：`ValidateDelegationChain` 对 `payload.delegationChain` 强制执行单调权限衰减（子跳 `scopes` 必须是父跳严格子集，否则置位 `agent_scope_escalated=true`）、最大委托深度限制（默认 `-agent-max-delegation-depth=3`）与每跳过期校验，命中 `R-13`（`AGENT_DELEGATION_VIOLATION`）时短路阻断（`REJECT`）。
 - **HITL 人工二次审批状态机与防自审批**：`Governor` 管理 `PENDING -> APPROVED | DENIED` 审批工单生命周期（默认 `-agent-hitl-ttl=5m`），拒绝 `approverId == subjectId` 的自审批（`403 self_approval_forbidden`）及重复状态跃迁（`409 invalid_transition`），并在审批后主动失效 L1 `agent.tool_call` 缓存。
-- **Redis 原子存储（`internal/adapter/redis/agent_approval.go`）**：通过 Lua 脚本原子维护工单键 `risk:agent:hitl:{tenant}:{approvalID}` 与批准索引键 `risk:agent:hitl:idx:{tenant}:{subject}:{tool}:{argsHash}`（TTL 自动对齐 `expiresAt - nowSec`）。
+- **Redis 原子存储（`internal/adapter/redis/agent_approval.go`）**：通过共享 `{tenant}` hash tag 维护工单键 `risk:agent:hitl:{tenant}:{approvalID}` 与批准索引集合 `risk:agent:hitl:idx:{tenant}:{subject}:{tool}:{argsHash}`（TTL 自动对齐 `expiresAt - nowSec`），`FindApproved` 在 Go 侧通过 `SMEMBERS`/`GET`/`SREM` 检索并清理过期条目。
 - **HTTP 端点与特征闭环**：提供 `POST /v1/agent/approvals`、`POST /v1/agent/approvals/{approve,deny}` 与 `GET /v1/agent/approvals/{id}`；`WindowFeatureProvider` 与 `redis.FeatureProvider` 在每次 `agent.tool_call` 评估时实时调用 `AssessToolCall` 注入 `agent_delegation_depth`、`agent_scope_escalated`、`agent_hitl_approved`（不将单次 OBO 链缓存到 L1），闭合 `R-08` `CHALLENGE -> PASS` 闭环并暴露 `risk_agent_gov_total` 指标。
 
 ### 注册反滥用串行漏斗、双槽位零明文 OTP 与动态滑块豁免（`internal/regfunnel`, `internal/adapter/redis/regfunnel_store.go`）
@@ -499,18 +501,20 @@ sequenceDiagram
 ### 双轨终端设备指纹模糊合并与克隆分叉检测（`internal/devicefp`, `internal/adapter/redis/devicefp_store.go`）
 
 - **纯内核槽位加权模糊合并与克隆检测（`internal/devicefp`）**：`ScoreSimilarity` 对 `PopJKT`(50)、`SMBIOSHash`(20)、`DiskSNHash`(15)、`MachineGUIDHash`(15)、`GPUHash`(10) 计算加权相似度，默认合并阈值 `-devicefp-merge-threshold=0.70`（`DEVICEFP_MERGE_THRESHOLD`），支持单硬盘更换等良性升级无感合并至同一 `deviceId`；同时对同一 `PopJKT` 强制执行两类克隆分叉检测——单调计数器回滚（`counter_rollback`）与短窗（`-devicefp-fork-window=30m` / `DEVICEFP_FORK_WINDOW`）内 2 个及以上核心硬件锚点分叉（`hardware_fork`），触发后锁定 `CloneFlagged` 状态（默认 30m TTL）。
-- **Redis 原子 Lua 存储（`internal/adapter/redis/devicefp_store.go`）**：维护档案键 `risk:devfp:prof:{tenant}:{deviceID}` 与槽位倒排索引键 `risk:devfp:idx:{tenant}:{slot}:{value}`（`pop`/`smbios`/`disk`/`mguid`，TTL 30 天），通过原子 Lua 脚本完成档案读写与多槽位候选召回。
+- **Redis 单键 Cluster 兼容存储（`internal/adapter/redis/devicefp_store.go`）**：维护档案键 `risk:devfp:prof:{tenant}:{deviceID}` 与槽位倒排集合键 `risk:devfp:idx:{tenant}:{slot}:{value}`（`pop`/`smbios`/`disk`/`mguid`，TTL 30 天），全部采用 Go 侧单键 `SET`/`GET`/`SADD`/`SMEMBERS`/`SREM` 操作（无跨槽 Lua），避免 Redis Cluster `CROSSSLOT`。
 - **规则与 HTTP 闭环**：新增 `R-16`（`DEVICE_CLONE_DETECTED`，`auth.login` 命中 `dev_clone_suspected == true` 短路 `REJECT`，`DEVICE_RISK`）；开放 `POST /v1/device/fingerprint/resolve` 与 `GET /v1/device/fingerprint/{id}`；`WindowFeatureProvider` 与 `redis.FeatureProvider` 实时读取 `payload.deviceId`/`payload.did`/`payload.deviceFingerprint` 调用 `Assess` 注入 `dev_clone_suspected` 与 `dev_fp_similarity`，并暴露 `risk_devicefp_ops_total` 指标。
 
 ### VSaaS 视频面跨租户 Space 隔离与批量偷窥防御（`internal/spaceguard`, `internal/adapter/redis/space_grant_store.go`）
 
 - **纯内核跨租户 Space 隔离与临时 PRO 安装商授权（`internal/spaceguard`）**：`Manager` 与 `MemoryStore` 管理客户临时 PRO 安装商授权（`grant_*`，默认 TTL `-space-grant-ttl=2h` / `SPACE_GRANT_TTL`），在 `Assess` 中校验主体租户与 `targetTenantId` 是否跨租户、授权是否存在且未过期/未吊销、`granteeTenantId` 匹配、`scopes` 覆盖（`live_view` / `privacy_control`）以及 `allowedCameraSns` 白名单。
-- **Redis 原子 Lua 存储（`internal/adapter/redis/space_grant_store.go`）**：通过原子 Lua 脚本维护授权键 `risk:space:grant:{customerTenant}:{grantID}` 与索引键 `risk:space:grant:idx:{customerTenant}:{spaceID}:{granteeSubjectID}`，支持创建、查询、即时吊销与活跃授权检索。
+- **Redis Cluster 兼容存储（`internal/adapter/redis/space_grant_store.go`）**：通过共享 `{customerTenant}` hash tag 维护授权键 `risk:space:grant:{customerTenant}:{grantID}` 与索引集合 `risk:space:grant:idx:{customerTenant}:{spaceID}:{granteeSubjectID}`，在 Go 侧通过 `SMEMBERS`/`GET`/`SREM` 检索活跃授权并清理过期/吊销条目。
 - **视频面 HLL 偷窥防御、规则与 HTTP 闭环**：在 `internal/feature/window_registry.go` 注册 `video.live_view` 10m 滑动窗口（`video_live_view_cnt_10m`）与 1m 分桶 10m HLL（`video_distinct_cam_uid_10m`，按 `operatorId`/`subjectId` 聚合不同 `cameraSn`）；新增 `R-17`（`SPACE_CROSS_TENANT_ACCESS_VIOLATION`，无有效授权短路 `REJECT`）、`R-18`（`VIDEO_BULK_CAMERA_SNOOPING`，`>= 15` 台不同摄像头或跨租户关闭隐私遮罩 `CHALLENGE`）及 `R-18-PRO`（`pro_installer` 租户层级将批量阈值提升至 `40`）；开放 `POST /v1/space/grants`、`POST /v1/space/grants/revoke`、`GET /v1/space/grants/{id}` 并暴露 `risk_spaceguard_ops_total` 指标。
 
-### K8s 生产部署要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`）
+### K8s 生产部署与 Redis Cluster 兼容要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`, `internal/adapter/redis/resp.go`）
 
 - **容器镜像**：多阶段静态编译（`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`），运行镜像采用 `gcr.io/distroless/static-debian12:nonroot`，最小攻击面运行 `risk-service` 与 `authz-probe`。
 - **资源与 GC 调优**：`requests: 250m CPU / 256Mi`，`limits: 1000m CPU / 512Mi`，显式配置 `GOMEMLIMIT=400MiB` 防止容器 OOMKill。
-- **探针与优雅停机**：`startupProbe`/`readinessProbe` 探测 `/readyz`，`livenessProbe` 探测 `/healthz`；`terminationGracePeriodSeconds: 30` 配合 `preStop: sleep 5` 等待 Service Endpoint 摘除，进程收到 `SIGTERM` 后立即将 `/readyz` 置为 `503`，在 15s 超时内排空在途 HTTP 请求并完成 JSONL 审计队列刷盘 `fsync`。
+- **探针与优雅停机 Endpoints 排空延迟**：`startupProbe`/`readinessProbe` 探测 `/readyz`，`livenessProbe` 探测 `/healthz`；进程收到 `SIGTERM` 后立即调用 `srv.SetReady(false)` 将 `/readyz` 置为 `503`，若配置了 `-shutdown-drain-delay` / `SHUTDOWN_DRAIN_DELAY` 则先等待该排空窗口让 K8s kube-proxy/Ingress 完成 Service Endpoint 摘除，再执行 `httpSrv.Shutdown(ctx)`、JSONL 审计刷盘与 `respClient.Close()`。
+- **RESPClient 连接池、`EVALSHA` 与 Cluster 路由（`internal/adapter/redis/resp.go`）**：按节点地址维护空闲 TCP 连接池（每节点默认上限 16），复用前设置 deadline、异常/EOF 断链自动摘除并透明重建连接重试一次；Lua 脚本优先发送 `EVALSHA` 并在 `-NOSCRIPT` 时自动降级 `EVAL` 缓存；支持最多 3 跳 Redis Cluster `-MOVED` 与 `-ASK`（同连接先发 `ASKING` 再发原命令）重定向并对新节点自动执行 `AUTH`（`SELECT` 仅在 `db > 0` 时发送）。
+- **Redis Cluster 槽位安全门禁（`internal/adapter/redis/cluster_safety_test.go`）**：多键 Lua 脚本统一声明 `KEYS[1]`/`KEYS[2]` 并共享 `{hash_tag}`，禁止在 Lua 内使用 `..` 动态拼接未声明的 Redis 键；多槽索引查询统一在 Go 侧按单键扇出并清理过期成员。
 - **弹性伸缩与指标抓取**：HPA 配置 `3..12` 副本（目标 CPU 利用率 `65%`），Pod Annotation 自动对接 Prometheus 抓取 `:8080/metrics`。
