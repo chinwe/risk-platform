@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,10 @@ import (
 	"github.com/chinwe/risk-platform/internal/engine"
 )
 
-const maxAdminBodyBytes = 64 << 10
+const (
+	maxAdminBodyBytes       = 64 << 10
+	defaultRoutingSyncTimeout = 500 * time.Millisecond
+)
 
 type RoutingStateView struct {
 	Mode              engine.RoutingMode `json:"mode"`
@@ -29,6 +33,8 @@ type RoutingStateView struct {
 	CanaryBasisPoints int                `json:"canaryBasisPoints"`
 	CanaryPct         float64            `json:"canaryPct"`
 	ShadowNonCanary   bool               `json:"shadowNonCanary"`
+	Revision          int64              `json:"revision,omitempty"`
+	ClusterSynced     *bool              `json:"clusterSynced,omitempty"`
 }
 
 type RoutingUpdateRequest struct {
@@ -54,6 +60,7 @@ type DegradeUpdateRequest struct {
 
 type AdminServer struct {
 	router       *engine.PolicyRouter
+	routingStore engine.PolicyRoutingStore
 	degradeCoord *degrade.Coordinator
 	token        []byte
 	logger       *slog.Logger
@@ -90,6 +97,10 @@ func NewAdminServer(router *engine.PolicyRouter, token string, logger *slog.Logg
 
 func (s *AdminServer) SetDegradeCoordinator(c *degrade.Coordinator) {
 	s.degradeCoord = c
+}
+
+func (s *AdminServer) SetPolicyRoutingStore(store engine.PolicyRoutingStore) {
+	s.routingStore = store
 }
 
 func (s *AdminServer) Handler() http.Handler {
@@ -225,6 +236,7 @@ func (s *AdminServer) handleUpdateRouting(w http.ResponseWriter, r *http.Request
 		candidate  *engine.RuleSet
 		prevMode   engine.RoutingMode
 		prevBP     int
+		prevRev    int64
 		bp         int
 		shadowNC   bool
 	)
@@ -233,6 +245,7 @@ func (s *AdminServer) handleUpdateRouting(w http.ResponseWriter, r *http.Request
 		candidate = cur.Candidate
 		prevMode = cur.Mode
 		prevBP = cur.CanaryBasisPoints
+		prevRev = cur.Revision
 		bp = cur.CanaryBasisPoints
 		shadowNC = cur.ShadowNonCanary
 	}
@@ -253,6 +266,8 @@ func (s *AdminServer) handleUpdateRouting(w http.ResponseWriter, r *http.Request
 		Mode:              req.Mode,
 		CanaryBasisPoints: bp,
 		ShadowNonCanary:   shadowNC,
+		Revision:          nextMonotonicRevision(prevRev),
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if err := s.router.Swap(next); err != nil {
 		s.updateRejected.Add(1)
@@ -267,6 +282,11 @@ func (s *AdminServer) handleUpdateRouting(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	view := snapshotToView(next)
+	if synced, configured := s.persistRouting(r.Context(), "update", next); configured {
+		view.ClusterSynced = &synced
+	}
+
 	s.updateSuccess.Add(1)
 	s.logger.Info("admin_policy_routing_change",
 		"action", "update",
@@ -276,8 +296,9 @@ func (s *AdminServer) handleUpdateRouting(w http.ResponseWriter, r *http.Request
 		"new_mode", next.Mode,
 		"prev_bp", prevBP,
 		"new_bp", next.CanaryBasisPoints,
+		"revision", next.Revision,
 	)
-	writeAdminJSON(w, http.StatusOK, snapshotToView(next))
+	writeAdminJSON(w, http.StatusOK, view)
 }
 
 func (s *AdminServer) handleRollback(w http.ResponseWriter, r *http.Request) {
@@ -305,12 +326,14 @@ func (s *AdminServer) handleRollback(w http.ResponseWriter, r *http.Request) {
 		candidate *engine.RuleSet
 		prevMode  engine.RoutingMode
 		prevBP    int
+		prevRev   int64
 	)
 	if cur != nil {
 		primary = cur.Primary
 		candidate = cur.Candidate
 		prevMode = cur.Mode
 		prevBP = cur.CanaryBasisPoints
+		prevRev = cur.Revision
 	}
 
 	next := &engine.PolicySnapshot{
@@ -319,6 +342,8 @@ func (s *AdminServer) handleRollback(w http.ResponseWriter, r *http.Request) {
 		Mode:              engine.ModePrimaryOnly,
 		CanaryBasisPoints: 0,
 		ShadowNonCanary:   false,
+		Revision:          nextMonotonicRevision(prevRev),
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if err := s.router.Swap(next); err != nil {
 		s.rollbackRejected.Add(1)
@@ -332,6 +357,11 @@ func (s *AdminServer) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	view := snapshotToView(next)
+	if synced, configured := s.persistRouting(r.Context(), "rollback", next); configured {
+		view.ClusterSynced = &synced
+	}
+
 	s.rollbackSuccess.Add(1)
 	s.logger.Info("admin_policy_routing_change",
 		"action", "rollback",
@@ -341,8 +371,51 @@ func (s *AdminServer) handleRollback(w http.ResponseWriter, r *http.Request) {
 		"new_mode", next.Mode,
 		"prev_bp", prevBP,
 		"new_bp", next.CanaryBasisPoints,
+		"revision", next.Revision,
 	)
-	writeAdminJSON(w, http.StatusOK, snapshotToView(next))
+	writeAdminJSON(w, http.StatusOK, view)
+}
+
+func (s *AdminServer) persistRouting(ctx context.Context, action string, snap *engine.PolicySnapshot) (synced bool, configured bool) {
+	if s.routingStore == nil {
+		return false, false
+	}
+	saveCtx, cancel := context.WithTimeout(ctx, defaultRoutingSyncTimeout)
+	defer cancel()
+	if err := s.routingStore.Save(saveCtx, snapshotToRoutingState(snap)); err != nil {
+		s.logger.Warn("admin_policy_routing_sync_failed",
+			"action", action,
+			"revision", snap.Revision,
+			"err", err,
+		)
+		return false, true
+	}
+	return true, true
+}
+
+func nextMonotonicRevision(prev int64) int64 {
+	next := prev + 1
+	if nowMs := time.Now().UnixMilli(); nowMs > next {
+		next = nowMs
+	}
+	return next
+}
+
+func snapshotToRoutingState(snap *engine.PolicySnapshot) engine.PolicyRoutingState {
+	state := engine.PolicyRoutingState{
+		Mode:              snap.Mode,
+		CanaryBasisPoints: snap.CanaryBasisPoints,
+		ShadowNonCanary:   snap.ShadowNonCanary,
+		Revision:          snap.Revision,
+		UpdatedAt:         snap.UpdatedAt,
+	}
+	if snap.Primary != nil {
+		state.PrimaryVersion = snap.Primary.Version
+	}
+	if snap.Candidate != nil {
+		state.CandidateVersion = snap.Candidate.Version
+	}
+	return state
 }
 
 func (s *AdminServer) PrometheusMetrics() string {
@@ -372,6 +445,7 @@ func snapshotToView(snap *engine.PolicySnapshot) RoutingStateView {
 		CanaryBasisPoints: snap.CanaryBasisPoints,
 		CanaryPct:         float64(snap.CanaryBasisPoints) / 100.0,
 		ShadowNonCanary:   snap.ShadowNonCanary,
+		Revision:          snap.Revision,
 	}
 	if snap.Primary != nil {
 		v.PrimaryVersion = snap.Primary.Version

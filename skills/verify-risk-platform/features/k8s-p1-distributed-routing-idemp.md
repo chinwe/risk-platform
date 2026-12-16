@@ -1,0 +1,13 @@
+# Feature: K8s P1 Multi-Replica Distributed Routing Sync, SET NX EX Idempotency & Live Revocation
+
+## Scope
+- `internal/engine/router.go`, `internal/adapter/redis/policy_routing_store.go`, `internal/server/admin.go`, `cmd/risk-service/main.go`: `PolicyRoutingStore` interface + Redis single-key (`risk:policy:routing`) persistence with monotonic `Revision` / `UpdatedAt`; `PUT /admin/v1/policy/routing` and `POST /admin/v1/policy/rollback` persist state (fail-open with `clusterSynced` indicator); startup `Load` and background sync loop (`-policy-sync-interval` / `POLICY_SYNC_INTERVAL`, default `2s`) converge all replicas via `router.ApplyRoutingState`.
+- `internal/feature/ingest.go`, `internal/ssf/ssf.go`, `internal/adapter/redis/idemp_store.go`: `IdempotencyStore` (`Claim`) and `ReplayStore` (`ClaimJTI`) implemented via single-key Redis `SET <key> 1 EX <ttlSec> NX` (`risk:ingest:idemp:{<tenant>}:<eventId>`, `risk:ssf:jti:<jti>`) with fail-open fallback to local in-memory maps on transient Redis error.
+- `internal/adapter/redis/provider.go`: `SSFSignals` (`applySSF`) and `DBSCStore` (`applyDBSC`) evaluated live on every `Fetch` (both L1 cache hit and miss) on top of L1-cached window counters, eliminating up to 2s cross-Pod revocation lag without mutating cached entries.
+- `internal/server/http.go`, `cmd/risk-service/main.go`: `-readyz-check-redis` (`READYZ_CHECK_REDIS`, default `false`) wires `redisClient.Ping` into `HTTPServer.SetReadyCheck` with a bounded `500ms` timeout in `/readyz`.
+
+## Verification Criteria
+1. Two-replica E2E (`TestE2E_DistributedPolicyRoutingSyncAndRollback`): `PUT /admin/v1/policy/routing` (`canaryPct=100`) and `POST /admin/v1/policy/rollback` on Pod A persist to `risk:policy:routing` (`clusterSynced=true`) and converge on Pod B within the sync window, routing live evaluations through `cand-v2` and back to primary.
+2. Cross-instance `IdempStore` (`TestCrossInstanceIngestorAndSSFReplayProtection`): two separate `feature.Ingestor` and `ssf.Receiver` instances sharing Redis deduplicate `eventId` and block replayed `jti` across Pods, while failing open to local maps when Redis is unreachable.
+3. Live SSF/DBSC bypass (`TestFeatureProviderLiveSSFAndDBSCBypassL1Cache`): after populating the 2s L1 cache, immediate `SignalStore.SetSignal` and `dbsc.Store.RevokeSession` are reflected on the very next `Fetch` call (< 50ms).
+4. `/readyz` Redis check (`TestReadyzWithDependencyCheck`, `TestE2E_ReadyzRedisCheck`): returns `200` when Redis is healthy and `503` when `-readyz-check-redis=true` and Redis is unreachable, while preserving `SetReady(false)` drain behavior.

@@ -1423,6 +1423,7 @@ type statefulRESPServer struct {
 	mu       sync.Mutex
 	counters map[string]int64
 	leases   map[string]degradeLeaseEntry
+	kv       map[string]string
 	incrs    []int64
 	scripts  map[string]string
 	conns    map[net.Conn]struct{}
@@ -1439,6 +1440,7 @@ func startStatefulRESPServer(t *testing.T) *statefulRESPServer {
 		ln:       ln,
 		counters: make(map[string]int64),
 		leases:   make(map[string]degradeLeaseEntry),
+		kv:       make(map[string]string),
 		scripts:  make(map[string]string),
 		conns:    make(map[net.Conn]struct{}),
 	}
@@ -1506,6 +1508,43 @@ func (s *statefulRESPServer) serveConn(c net.Conn) {
 			_, _ = w.WriteString("+OK\r\n")
 		case "PING":
 			_, _ = w.WriteString("+PONG\r\n")
+		case "GET":
+			if len(args) < 2 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				s.mu.Lock()
+				val, ok := s.kv[args[1]]
+				s.mu.Unlock()
+				if !ok {
+					_, _ = w.WriteString("$-1\r\n")
+				} else {
+					_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(val), val)
+				}
+			}
+		case "SET":
+			if len(args) < 3 {
+				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
+			} else {
+				nx := false
+				for i := 3; i < len(args); i++ {
+					opt := strings.ToUpper(args[i])
+					if opt == "NX" {
+						nx = true
+					} else if opt == "EX" && i+1 < len(args) {
+						i++
+					}
+				}
+				s.mu.Lock()
+				_, exists := s.kv[args[1]]
+				if nx && exists {
+					s.mu.Unlock()
+					_, _ = w.WriteString("$-1\r\n")
+				} else {
+					s.kv[args[1]] = args[2]
+					s.mu.Unlock()
+					_, _ = w.WriteString("+OK\r\n")
+				}
+			}
 		case "EVAL", "EVALSHA":
 			if len(args) < 3 {
 				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
@@ -3458,6 +3497,194 @@ func TestE2EGracefulShutdownEndpointsDrainDelay(t *testing.T) {
 
 	if elapsed := time.Since(sigTime); elapsed < 550*time.Millisecond {
 		t.Fatalf("expected exit after >=550ms drain delay, exited in %v", elapsed)
+	}
+}
+
+func TestE2E_DistributedPolicyRoutingSyncAndRollback(t *testing.T) {
+	redisSrv := startStatefulRESPServer(t)
+
+	adminAddrA := reserveLoopbackAddr(t)
+	adminAddrB := reserveLoopbackAddr(t)
+	const adminToken = "e2e-routing-sync-secret"
+	candDir := filepath.Join(repoRoot, "configs", "rules")
+
+	replicaA := startRiskService(t,
+		"-admin-addr="+adminAddrA,
+		"-admin-token="+adminToken,
+		"-redis-addr="+redisSrv.Addr(),
+		"-candidate-rules-dir="+candDir,
+		"-candidate-version=cand-v2",
+		"-policy-sync-interval=100ms",
+	)
+	replicaB := startRiskService(t,
+		"-admin-addr="+adminAddrB,
+		"-admin-token="+adminToken,
+		"-redis-addr="+redisSrv.Addr(),
+		"-candidate-rules-dir="+candDir,
+		"-candidate-version=cand-v2",
+		"-policy-sync-interval=100ms",
+	)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	waitAdmin := func(base string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			req, _ := http.NewRequest(http.MethodGet, base+"/admin/v1/policy/routing", nil)
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			if resp, err := client.Do(req); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("admin endpoint %s did not become ready", base)
+	}
+	waitAdmin("http://" + adminAddrA)
+	waitAdmin("http://" + adminAddrB)
+
+	// 1. PUT /admin/v1/policy/routing on Pod A -> canary 100%.
+	putReq, _ := http.NewRequest(http.MethodPut, "http://"+adminAddrA+"/admin/v1/policy/routing",
+		strings.NewReader(`{"mode":"canary","canaryPct":100,"actor":"e2e","reason":"sync_test"}`))
+	putReq.Header.Set("Authorization", "Bearer "+adminToken)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT /admin/v1/policy/routing on A: %v", err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT routing on A expected 200, got %d: %s", putResp.StatusCode, string(putBody))
+	}
+	if !strings.Contains(string(putBody), `"clusterSynced":true`) {
+		t.Fatalf("expected clusterSynced=true in PUT response, got %s", string(putBody))
+	}
+
+	// 2. Poll Pod B until it converges to canary 100%.
+	type routingView struct {
+		Mode              string `json:"mode"`
+		CanaryBasisPoints int    `json:"canaryBasisPoints"`
+	}
+	var convergedCanary bool
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		getReq, _ := http.NewRequest(http.MethodGet, "http://"+adminAddrB+"/admin/v1/policy/routing", nil)
+		getReq.Header.Set("Authorization", "Bearer "+adminToken)
+		resp, err := client.Do(getReq)
+		if err == nil {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var v routingView
+			if json.Unmarshal(raw, &v) == nil && v.Mode == "canary" && v.CanaryBasisPoints == 10000 {
+				convergedCanary = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !convergedCanary {
+		t.Fatalf("replica B did not converge to canary 100%% within deadline\nA logs:\n%s\nB logs:\n%s", replicaA.logOutput(), replicaB.logOutput())
+	}
+
+	// Evaluate on Pod B and verify canary cohort metric increments for cand-v2.
+	status, raw, _ := postEvaluate(t, replicaB.base, map[string]any{
+		"requestId":   "req-route-b-1",
+		"subjectType": "user",
+		"subjectId":   "u_route_b",
+		"tenantId":    "t_route_b",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-route-b-1",
+		"payload":     map[string]any{},
+		"features":    map[string]any{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("evaluate on B failed: %d %s", status, string(raw))
+	}
+	if metricsB := getMetrics(t, replicaB.base); !strings.Contains(metricsB, `risk_policy_route_total{cohort="canary",version="cand-v2"} 1`) {
+		t.Fatalf("expected Pod B to route via cand-v2 canary, metrics:\n%s", metricsB)
+	}
+
+	// 3. POST /admin/v1/policy/rollback on Pod A -> Pod B converges back to primary_only.
+	rbReq, _ := http.NewRequest(http.MethodPost, "http://"+adminAddrA+"/admin/v1/policy/rollback",
+		strings.NewReader(`{"actor":"e2e","reason":"rollback_sync"}`))
+	rbReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rbResp, err := client.Do(rbReq)
+	if err != nil {
+		t.Fatalf("POST /admin/v1/policy/rollback on A: %v", err)
+	}
+	rbBody, _ := io.ReadAll(rbResp.Body)
+	_ = rbResp.Body.Close()
+	if rbResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST rollback on A expected 200, got %d: %s", rbResp.StatusCode, string(rbBody))
+	}
+
+	var convergedRollback bool
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		getReq, _ := http.NewRequest(http.MethodGet, "http://"+adminAddrB+"/admin/v1/policy/routing", nil)
+		getReq.Header.Set("Authorization", "Bearer "+adminToken)
+		resp, err := client.Do(getReq)
+		if err == nil {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var v routingView
+			if json.Unmarshal(raw, &v) == nil && v.Mode == "primary_only" && v.CanaryBasisPoints == 0 {
+				convergedRollback = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !convergedRollback {
+		t.Fatalf("replica B did not converge to primary_only rollback within deadline")
+	}
+}
+
+func TestE2E_ReadyzRedisCheck(t *testing.T) {
+	redisSrv := startStatefulRESPServer(t)
+	srv := startRiskService(t,
+		"-redis-addr="+redisSrv.Addr(),
+		"-readyz-check-redis=true",
+	)
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(srv.base + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected /readyz=200 when Redis is healthy, got %d", resp.StatusCode)
+	}
+
+	// Simulate Redis becoming unreachable.
+	_ = redisSrv.ln.Close()
+	redisSrv.mu.Lock()
+	for c := range redisSrv.conns {
+		_ = c.Close()
+	}
+	redisSrv.mu.Unlock()
+	redisSrv.wg.Wait()
+
+	var got503 bool
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := client.Get(srv.base + "/readyz")
+		if err == nil {
+			_ = r.Body.Close()
+			if r.StatusCode == http.StatusServiceUnavailable {
+				got503 = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !got503 {
+		t.Fatalf("expected /readyz=503 when Redis is unreachable")
 	}
 }
 

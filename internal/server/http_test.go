@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -637,5 +638,58 @@ func TestHTTPEventIngestEndpoint(t *testing.T) {
 	resp503.Body.Close()
 	if resp503.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("failing backend status: got %d, want 503", resp503.StatusCode)
+	}
+}
+
+func TestReadyzWithDependencyCheck(t *testing.T) {
+	srv := newTestHTTPServer(t)
+	h := srv.Handler()
+
+	// Default (no readyCheck): 200.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when readyCheck unset, got %d", rec.Code)
+	}
+
+	// Failing readyCheck: 503.
+	var failErr atomic.Bool
+	failErr.Store(true)
+	var called atomic.Int64
+	srv.SetReadyCheck(func(ctx context.Context) error {
+		called.Add(1)
+		if failErr.Load() {
+			return errors.New("redis connection refused")
+		}
+		return nil
+	})
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when readyCheck fails, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "dependency_unavailable") {
+		t.Fatalf("expected dependency_unavailable in body, got %s", rec.Body.String())
+	}
+
+	// Healthy readyCheck: 200.
+	failErr.Store(false)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when readyCheck succeeds, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Shutdown drain (SetReady(false)) short-circuits without calling readyCheck.
+	prevCalls := called.Load()
+	srv.SetReady(false)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when SetReady(false), got %d", rec.Code)
+	}
+	if called.Load() != prevCalls {
+		t.Fatalf("expected readyCheck not called during shutdown drain")
 	}
 }

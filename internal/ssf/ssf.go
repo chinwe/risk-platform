@@ -207,6 +207,10 @@ type ActionSink interface {
 	Emit(ctx context.Context, action RevocationAction) error
 }
 
+type ReplayStore interface {
+	ClaimJTI(ctx context.Context, jti string, ttl time.Duration) (claimed bool, err error)
+}
+
 type MemoryActionSink struct {
 	mu      sync.Mutex
 	actions []RevocationAction
@@ -238,6 +242,7 @@ type Config struct {
 	JTITTLSec        int64
 	Verifier         TokenVerifier
 	Sink             ActionSink
+	ReplayStore      ReplayStore
 }
 
 type IngestResult struct {
@@ -258,6 +263,7 @@ type Receiver struct {
 	jtiTTLSec        int64
 	verifier         TokenVerifier
 	sink             ActionSink
+	replayStore      ReplayStore
 
 	mu       sync.Mutex
 	seenJTI  map[string]int64
@@ -286,9 +292,17 @@ func NewReceiver(cfg Config) *Receiver {
 		jtiTTLSec:        jtiTTL,
 		verifier:         cfg.Verifier,
 		sink:             cfg.Sink,
+		replayStore:      cfg.ReplayStore,
 		seenJTI:          make(map[string]int64),
 		counters:         make(map[metricKey]int64),
 	}
+}
+
+func (r *Receiver) SetReplayStore(store ReplayStore) {
+	if r == nil {
+		return
+	}
+	r.replayStore = store
 }
 
 func (r *Receiver) Ingest(ctx context.Context, rawSET string, nowSec int64) (IngestResult, *DeliveryError) {
@@ -364,6 +378,14 @@ func (r *Receiver) Ingest(ctx context.Context, rawSET string, nowSec int64) (Ing
 		return IngestResult{}, &DeliveryError{
 			Err:         ErrInvalidRequest,
 			Description: "no supported SSF event types in SET",
+		}
+	}
+
+	if r.replayStore != nil {
+		claimed, err := r.replayStore.ClaimJTI(ctx, claims.Jti, time.Duration(r.jtiTTLSec)*time.Second)
+		if err == nil && !claimed {
+			r.incMetric(firstEventLabel(claims.Events), "duplicate")
+			return IngestResult{JTI: claims.Jti, Duplicate: true}, nil
 		}
 	}
 
