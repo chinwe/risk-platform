@@ -29,6 +29,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/server"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/spaceguard"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -164,6 +165,7 @@ func main() {
 	regOTPTTL := flag.Duration("reg-otp-ttl", 5*time.Minute, "TTL for registration OTP codes (falls back to REG_OTP_TTL)")
 	deviceFPMergeThreshold := flag.Float64("devicefp-merge-threshold", 0.70, "Similarity threshold for fuzzy device fingerprint merge (falls back to DEVICEFP_MERGE_THRESHOLD)")
 	deviceFPForkWindow := flag.Duration("devicefp-fork-window", 30*time.Minute, "Time window for device hardware fork clone detection (falls back to DEVICEFP_FORK_WINDOW)")
+	spaceGrantTTL := flag.Duration("space-grant-ttl", 2*time.Hour, "Default TTL for temporary PRO installer cross-tenant space grants (falls back to SPACE_GRANT_TTL)")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
@@ -390,6 +392,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	resolvedSpaceGrantTTL := *spaceGrantTTL
+	if !explicitFlags["space-grant-ttl"] {
+		if envVal := resolveFlagOrEnv("", "SPACE_GRANT_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid SPACE_GRANT_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedSpaceGrantTTL = parsed
+		}
+	}
+	if resolvedSpaceGrantTTL <= 0 {
+		logger.Error("space-grant-ttl must be positive", "value", resolvedSpaceGrantTTL)
+		os.Exit(1)
+	}
+
 	maxInFlight := *ingestMaxInFlight
 	if !explicitFlags["ingest-max-inflight"] {
 		if envVal := resolveFlagOrEnv("", "INGEST_MAX_INFLIGHT"); envVal != "" {
@@ -509,6 +527,8 @@ func main() {
 	var regFunnelMgr *regfunnel.Manager
 	var deviceFPStore devicefp.Store
 	var deviceFPMgr *devicefp.Manager
+	var spaceGrantStore spaceguard.Store
+	var spaceGuardMgr *spaceguard.Manager
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
@@ -543,6 +563,9 @@ func main() {
 			ForkWindow:     resolvedDeviceFPForkWindow,
 		})
 		redisFP.SetDeviceFP(deviceFPMgr)
+		spaceGrantStore = redisadapter.NewSpaceGrantStore(client)
+		spaceGuardMgr = spaceguard.NewManager(spaceGrantStore, resolvedSpaceGrantTTL, nil)
+		redisFP.SetSpaceGuard(spaceGuardMgr)
 		fp = redisFP
 		ssfInvalidator = redisFP
 		dbscInvalidator = redisFP
@@ -584,6 +607,9 @@ func main() {
 			ForkWindow:     resolvedDeviceFPForkWindow,
 		})
 		winFP.SetDeviceFP(deviceFPMgr)
+		spaceGrantStore = spaceguard.NewMemoryStore()
+		spaceGuardMgr = spaceguard.NewManager(spaceGrantStore, resolvedSpaceGrantTTL, nil)
+		winFP.SetSpaceGuard(spaceGuardMgr)
 		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
@@ -637,6 +663,7 @@ func main() {
 	srv.SetAgentGovernor(agentGov)
 	srv.SetRegFunnel(regFunnelMgr)
 	srv.SetDeviceFP(deviceFPMgr)
+	srv.SetSpaceGuard(spaceGuardMgr)
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)

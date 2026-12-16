@@ -1,0 +1,45 @@
+id: R-18-PRO
+name: VIDEO_BULK_CAMERA_SNOOPING_PRO_INSTALLER
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-3.2]
+desc: B-end PRO installer override for R-18 with higher multi-camera commissioning threshold (40 distinct SNs) and grant-backed privacy mask check
+overrides_rule: R-18
+scope:
+  tenant_tiers: [pro_installer]
+
+when:
+  event: video.live_view
+
+features:
+  - video_distinct_cam_uid_10m
+  - video_privacy_mask_off
+  - space_installer_grant_valid
+
+expr: "jgte(video_distinct_cam_uid_10m, 40) or (video_privacy_mask_off == true and not space_installer_grant_valid)"
+
+priority: 93
+score: 75
+decision: CHALLENGE
+short_circuit: false
+category: VOLUME_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P2, dedup: 10m }
+
+tests:
+  - name: pro_installer_bulk_snooping_hit
+    kind: hit
+    given: { video_distinct_cam_uid_10m: 45, video_privacy_mask_off: false, space_installer_grant_valid: true }
+    expect: CHALLENGE
+  - name: pro_installer_commissioning_20_cams_miss
+    kind: miss
+    given: { video_distinct_cam_uid_10m: 20, video_privacy_mask_off: false, space_installer_grant_valid: true }
+    expect: PASS
+  - name: pro_installer_privacy_mask_without_grant_boundary
+    kind: boundary
+    given: { video_distinct_cam_uid_10m: 2, video_privacy_mask_off: true, space_installer_grant_valid: false }
+    expect: CHALLENGE

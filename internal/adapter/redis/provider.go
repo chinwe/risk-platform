@@ -19,6 +19,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/spaceguard"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -30,6 +31,7 @@ type Config struct {
 	AgentGov      *agentgov.Governor
 	RegFunnel     *regfunnel.Manager
 	DeviceFP      *devicefp.Manager
+	SpaceGuard    *spaceguard.Manager
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -54,6 +56,7 @@ type FeatureProvider struct {
 	agentGov      *agentgov.Governor
 	regFunnel     *regfunnel.Manager
 	deviceFP      *devicefp.Manager
+	spaceGuard    *spaceguard.Manager
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -97,6 +100,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		agentGov:      cfg.AgentGov,
 		regFunnel:     cfg.RegFunnel,
 		deviceFP:      cfg.DeviceFP,
+		spaceGuard:    cfg.SpaceGuard,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -141,6 +145,13 @@ func (p *FeatureProvider) SetDeviceFP(mgr *devicefp.Manager) {
 	p.deviceFP = mgr
 }
 
+func (p *FeatureProvider) SetSpaceGuard(mgr *spaceguard.Manager) {
+	if p == nil {
+		return
+	}
+	p.spaceGuard = mgr
+}
+
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
 	if p == nil {
 		return
@@ -172,6 +183,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	var hllGroup string
 	if hasHLLSpec {
 		hllGroup = feature.ResolveHLLGroup(hllSpec, req.Payload)
+		if hllGroup == "" && eventType == "video.live_view" {
+			hllGroup = strings.TrimSpace(req.SubjectID)
+		}
 	}
 	sessionID := service.ResolveSessionID(req)
 	cacheKey := req.TenantID + "|" + req.SubjectID + "|" + eventType + "|" + hllGroup + "|" + sessionID
@@ -198,6 +212,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 				return nil, err
 			}
 			if err := p.applyDeviceFP(ctx, req, base); err != nil {
+				return nil, err
+			}
+			if err := p.applySpaceGuard(ctx, eventType, req, base); err != nil {
 				return nil, err
 			}
 			return mergeFeatures(base, req.Features), nil
@@ -279,6 +296,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		fetched["agent_hitl_approved"] = approved
 	}
 	if err := p.applyRegFunnel(fetchCtx, eventType, req, fetched); err != nil {
+		return nil, err
+	}
+	if err := p.applySpaceGuard(fetchCtx, eventType, req, fetched); err != nil {
 		return nil, err
 	}
 
@@ -409,4 +429,13 @@ func (p *FeatureProvider) applyDeviceFP(ctx context.Context, req service.DecideR
 		}
 	}
 	return nil
+}
+
+func (p *FeatureProvider) applySpaceGuard(ctx context.Context, eventType string, req service.DecideRequest, out map[string]any) error {
+	if p == nil || p.spaceGuard == nil || eventType != "video.live_view" {
+		return nil
+	}
+	sgCtx, sgCancel := context.WithTimeout(ctx, p.sourceTimeout)
+	defer sgCancel()
+	return service.ApplySpaceGuard(sgCtx, p.spaceGuard, req, out)
 }

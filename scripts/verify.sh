@@ -1068,6 +1068,119 @@ with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
     metrics_txt2 = resp.read().decode()
 assert 'risk_devicefp_ops_total{op="merged"} 1' in metrics_txt2, "missing risk_devicefp_ops_total merged"
 assert 'risk_devicefp_ops_total{op="clone_counter_rollback"} 1' in metrics_txt2, "missing risk_devicefp_ops_total clone_counter_rollback"
+
+st, sg_no_grant = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-no-grant",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-1",
+    "payload": {"targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01"},
+})
+assert st == 200 and sg_no_grant["effect"] == "REJECT" and sg_no_grant["reasonCategory"] == "CREDENTIAL_RISK", f"expected R-17 REJECT without grant, got {st} {sg_no_grant}"
+
+st, sg_grant = req_json("/v1/space/grants", {
+    "customerTenantId": "t_cust",
+    "spaceId": "sp_v1",
+    "granteeSubjectId": "op_verify_1",
+    "granteeTenantId": "t_pro",
+    "scopes": ["live_view"],
+    "ttlSec": 1800,
+})
+assert st == 201 and sg_grant.get("grantId", "").startswith("grant_"), f"expected 201 grant, got {st} {sg_grant}"
+sg_grant_id = sg_grant["grantId"]
+
+st, sg_with_grant = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-with-grant",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-2",
+    "payload": {"targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01"},
+})
+assert st == 200 and sg_with_grant["effect"] == "PASS", f"expected PASS with grant, got {st} {sg_with_grant}"
+
+st, sg_priv_off = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-priv-off",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-3",
+    "payload": {"targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01", "privacyMaskOff": True},
+})
+assert st == 200 and sg_priv_off["effect"] == "REJECT", f"expected REJECT on unapproved privacyMaskOff, got {st} {sg_priv_off}"
+
+for i in range(1, 21):
+    st, ing_cam = req_json("/v1/events/ingest", {
+        "eventId": f"verify-sg-cam-{i:02d}",
+        "tenantId": "t_pro",
+        "subjectId": "op_verify_1",
+        "eventType": "video.live_view",
+        "delta": 1,
+        "distinctGroup": "op_verify_1",
+        "distinctMember": f"cam_{i:02d}",
+    })
+    assert st == 200, f"expected 200 on video.live_view ingest {i}, got {st} {ing_cam}"
+
+st, sg_bulk_cend = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-bulk-cend",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "tenantTier": "",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-4",
+    "payload": {"operatorId": "op_verify_1", "targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01"},
+})
+assert st == 200 and sg_bulk_cend["effect"] == "CHALLENGE" and sg_bulk_cend["reasonCategory"] == "VOLUME_RISK", f"expected R-18 CHALLENGE for C-end bulk snooping, got {st} {sg_bulk_cend}"
+
+st, sg_bulk_pro = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-bulk-pro",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "tenantTier": "pro_installer",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-5",
+    "payload": {"operatorId": "op_verify_1", "targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01"},
+})
+assert st == 200 and sg_bulk_pro["effect"] == "PASS", f"expected PASS for pro_installer at 20 distinct cams, got {st} {sg_bulk_pro}"
+
+st, sg_rev = req_json("/v1/space/grants/revoke", {
+    "customerTenantId": "t_cust",
+    "grantId": sg_grant_id,
+})
+assert st == 200 and sg_rev.get("revoked") is True, f"expected 200 revoked grant, got {st} {sg_rev}"
+
+st, sg_after_rev = req_json("/v1/risk/evaluate", {
+    "requestId": "verify-sg-after-rev",
+    "subjectType": "user",
+    "subjectId": "op_verify_1",
+    "tenantId": "t_pro",
+    "action": "video.live_view",
+    "eventType": "video.live_view",
+    "sid": "sid-verify-sg-6",
+    "payload": {"targetTenantId": "t_cust", "spaceId": "sp_v1", "cameraSn": "cam_01"},
+})
+assert st == 200 and sg_after_rev["effect"] == "REJECT", f"expected REJECT after grant revoke, got {st} {sg_after_rev}"
+
+with urllib.request.urlopen(base + "/metrics", timeout=5) as resp:
+    metrics_txt3 = resp.read().decode()
+for needle in (
+    'risk_spaceguard_ops_total{op="grant_created"} 1',
+    'risk_spaceguard_ops_total{op="grant_revoked"} 1',
+    'risk_spaceguard_ops_total{op="cross_tenant_allowed"} 3',
+    'risk_spaceguard_ops_total{op="cross_tenant_denied"} 3',
+):
+    assert needle in metrics_txt3, f"missing {needle} in /metrics"
 PY
 
 kill -TERM "$SRV_PID" 2>/dev/null || true

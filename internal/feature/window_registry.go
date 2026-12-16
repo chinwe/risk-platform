@@ -34,6 +34,7 @@ var eventWindowSpecs = map[string]WindowSpec{
 	"agent.tool_call":        {FeatureKey: "agent_tool_call_cnt_1m", BucketSec: 10, WindowSec: 60},
 	"device.credential_auth": {FeatureKey: "dev_cred_fail_sn", BucketSec: 10, WindowSec: 600},
 	"device.provision":       {FeatureKey: "dev_bind_attempt_cnt_uid", BucketSec: 10, WindowSec: 600},
+	"video.live_view":        {FeatureKey: "video_live_view_cnt_10m", BucketSec: 10, WindowSec: 600},
 }
 
 var eventHLLSpecs = map[string]HLLSpec{
@@ -60,6 +61,12 @@ var eventHLLSpecs = map[string]HLLSpec{
 		BucketSec:   60,
 		WindowSec:   600,
 		PayloadKeys: []string{"ip"},
+	},
+	"video.live_view": {
+		FeatureKey:  "video_distinct_cam_uid_10m",
+		BucketSec:   60,
+		WindowSec:   600,
+		PayloadKeys: []string{"operatorId", "subjectId"},
 	},
 }
 

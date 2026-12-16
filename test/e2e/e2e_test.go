@@ -3060,3 +3060,209 @@ func TestE2E_DeviceFingerprintFuzzyMergeAndCloneDetection(t *testing.T) {
 		}
 	}
 }
+
+func TestE2E_VSaaSVideoSpaceGuardAndBulkSnoopingClosedLoop(t *testing.T) {
+	srv := startRiskService(t)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	postJSON := func(path string, body map[string]any) (int, []byte) {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", path, err)
+		}
+		resp, err := client.Post(srv.base+path, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s body: %v", path, err)
+		}
+		return resp.StatusCode, out
+	}
+
+	// Cross-tenant video.live_view without grant -> REJECT (R-17).
+	status, raw1, dec1 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-no-grant",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-1",
+		"payload": map[string]any{
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+		},
+	})
+	if status != http.StatusOK || dec1.Effect != "REJECT" || dec1.ReasonCategory != "CREDENTIAL_RISK" {
+		t.Fatalf("expected REJECT/CREDENTIAL_RISK without grant, got status=%d resp=%+v raw=%s", status, dec1, string(raw1))
+	}
+
+	// Grant temporary PRO installer access for live_view on ("t_cust", "sp_1").
+	code, grantRaw := postJSON("/v1/space/grants", map[string]any{
+		"customerTenantId": "t_cust",
+		"spaceId":          "sp_1",
+		"granteeSubjectId": "op_1",
+		"granteeTenantId":  "t_pro",
+		"scopes":           []string{"live_view"},
+		"ttlSec":           1800,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /v1/space/grants expected 201, got %d: %s", code, string(grantRaw))
+	}
+	var createdGrant struct {
+		GrantID string `json:"grantId"`
+	}
+	if err := json.Unmarshal(grantRaw, &createdGrant); err != nil || createdGrant.GrantID == "" {
+		t.Fatalf("unexpected grant response: %s (err=%v)", string(grantRaw), err)
+	}
+
+	getResp, err := client.Get(fmt.Sprintf("%s/v1/space/grants/%s?customerTenantId=t_cust", srv.base, createdGrant.GrantID))
+	if err != nil {
+		t.Fatalf("GET /v1/space/grants: %v", err)
+	}
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/space/grants expected 200, got %d", getResp.StatusCode)
+	}
+
+	// Re-evaluate cross-tenant video.live_view -> PASS.
+	status, raw2, dec2 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-with-grant",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-2",
+		"payload": map[string]any{
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+		},
+	})
+	if status != http.StatusOK || dec2.Effect != "PASS" {
+		t.Fatalf("expected PASS with valid grant, got status=%d resp=%+v raw=%s", status, dec2, string(raw2))
+	}
+
+	// Cross-tenant privacyMaskOff: true when grant only has live_view -> REJECT (R-17).
+	status, raw3, dec3 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-privacy-off",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-3",
+		"payload": map[string]any{
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+			"privacyMaskOff": true,
+		},
+	})
+	if status != http.StatusOK || dec3.Effect != "REJECT" {
+		t.Fatalf("expected REJECT on unapproved privacyMaskOff, got status=%d resp=%+v raw=%s", status, dec3, string(raw3))
+	}
+
+	// Bulk camera snooping: ingest 20 distinct cameraSn members for operatorId op_1.
+	for i := 1; i <= 20; i++ {
+		code, ingRaw := postJSON("/v1/events/ingest", map[string]any{
+			"eventId":        fmt.Sprintf("e2e-sg-cam-%02d", i),
+			"tenantId":       "t_pro",
+			"subjectId":      "op_1",
+			"eventType":      "video.live_view",
+			"delta":          1,
+			"distinctGroup":  "op_1",
+			"distinctMember": fmt.Sprintf("cam_%02d", i),
+		})
+		if code != http.StatusOK {
+			t.Fatalf("ingest camera %d expected 200, got %d: %s", i, code, string(ingRaw))
+		}
+	}
+
+	// Default C-end tenant -> CHALLENGE (R-18, >= 15 distinct cams).
+	status, raw4, dec4 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-bulk-c-end",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"tenantTier":  "",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-4",
+		"payload": map[string]any{
+			"operatorId":     "op_1",
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+		},
+	})
+	if status != http.StatusOK || dec4.Effect != "CHALLENGE" || dec4.ReasonCategory != "VOLUME_RISK" {
+		t.Fatalf("expected CHALLENGE/VOLUME_RISK for default C-end bulk snooping, got status=%d resp=%+v raw=%s", status, dec4, string(raw4))
+	}
+
+	// pro_installer tenant with 20 distinct cams -> PASS (R-18-PRO threshold is 40).
+	status, raw5, dec5 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-bulk-pro",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"tenantTier":  "pro_installer",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-5",
+		"payload": map[string]any{
+			"operatorId":     "op_1",
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+		},
+	})
+	if status != http.StatusOK || dec5.Effect != "PASS" {
+		t.Fatalf("expected PASS for pro_installer at 20 distinct cams, got status=%d resp=%+v raw=%s", status, dec5, string(raw5))
+	}
+
+	// Revoke grant -> cross-tenant video.live_view immediately flips back to REJECT (R-17).
+	code, revRaw := postJSON("/v1/space/grants/revoke", map[string]any{
+		"customerTenantId": "t_cust",
+		"grantId":          createdGrant.GrantID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST /v1/space/grants/revoke expected 200, got %d: %s", code, string(revRaw))
+	}
+
+	status, raw6, dec6 := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-sg-after-revoke",
+		"subjectType": "user",
+		"subjectId":   "op_1",
+		"tenantId":    "t_pro",
+		"action":      "video.live_view",
+		"eventType":   "video.live_view",
+		"sid":         "sid-sg-6",
+		"payload": map[string]any{
+			"targetTenantId": "t_cust",
+			"spaceId":        "sp_1",
+			"cameraSn":       "cam_01",
+		},
+	})
+	if status != http.StatusOK || dec6.Effect != "REJECT" {
+		t.Fatalf("expected REJECT after grant revoke, got status=%d resp=%+v raw=%s", status, dec6, string(raw6))
+	}
+
+	metricsText := getMetrics(t, srv.base)
+	for _, needle := range []string{
+		`risk_spaceguard_ops_total{op="grant_created"} 1`,
+		`risk_spaceguard_ops_total{op="grant_revoked"} 1`,
+		`risk_spaceguard_ops_total{op="cross_tenant_allowed"} 3`,
+		`risk_spaceguard_ops_total{op="cross_tenant_denied"} 3`,
+	} {
+		if !strings.Contains(metricsText, needle) {
+			t.Fatalf("expected metric %q in /metrics:\n%s", needle, metricsText)
+		}
+	}
+}
+

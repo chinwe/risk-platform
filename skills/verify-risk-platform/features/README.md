@@ -28,4 +28,6 @@ User-facing journeys verified against real compiled binaries:
 
 20. Dual-track device fingerprint fuzzy merge & clone fork detection (`device-fp-clone-detection.md`): verifies `POST /v1/device/fingerprint/resolve` & `GET /v1/device/fingerprint/{id}`, benign single-disk replacement fuzzy merge (`merged=true`, `PASS`), monotonic counter rollback (`counter_rollback`) & 2+ anchor hardware fork (`hardware_fork`) detection flipping `auth.login` to `REJECT` (`R-16`), and `risk_devicefp_ops_total` metrics.
 
+21. VSaaS video plane cross-tenant space isolation & bulk camera snooping defense (`vsaas-video-space-guard.md`): verifies `POST /v1/space/grants`, `POST /v1/space/grants/revoke`, `GET /v1/space/grants/{id}`, `R-17` cross-tenant `REJECT -> PASS -> REJECT` lifecycle, `privacyMaskOff` scope enforcement, `video.live_view` 10m HLL distinct camera snooping (`R-18` `CHALLENGE` at >=15 vs `R-18-PRO` `pro_installer` `PASS` at 20), and `risk_spaceguard_ops_total` metrics.
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.
