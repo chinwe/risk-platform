@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -25,12 +26,29 @@ func (m RoutingMode) Valid() bool {
 	return m == ModePrimaryOnly || m == ModeShadow || m == ModeCanary
 }
 
+type PolicyRoutingState struct {
+	Mode              RoutingMode `json:"mode"`
+	PrimaryVersion    string      `json:"primaryVersion,omitempty"`
+	CandidateVersion  string      `json:"candidateVersion,omitempty"`
+	CanaryBasisPoints int         `json:"canaryBasisPoints"`
+	ShadowNonCanary   bool        `json:"shadowNonCanary"`
+	Revision          int64       `json:"revision"`
+	UpdatedAt         string      `json:"updatedAt,omitempty"`
+}
+
+type PolicyRoutingStore interface {
+	Save(ctx context.Context, state PolicyRoutingState) error
+	Load(ctx context.Context) (PolicyRoutingState, bool, error)
+}
+
 type PolicySnapshot struct {
 	Primary           *RuleSet
 	Candidate         *RuleSet
 	Mode              RoutingMode
 	CanaryBasisPoints int
 	ShadowNonCanary   bool
+	Revision          int64
+	UpdatedAt         string
 }
 
 type RouteResult struct {
@@ -123,6 +141,49 @@ func (r *PolicyRouter) Swap(snap *PolicySnapshot) error {
 		r.engine.SwapRuleSet(cp.Primary)
 	}
 	return nil
+}
+
+func (r *PolicyRouter) ApplyRoutingState(state PolicyRoutingState) (bool, error) {
+	cur := r.snapshot.Load()
+	if cur == nil || cur.Primary == nil {
+		return false, errors.New("policy router has no primary ruleset")
+	}
+	if state.Revision > 0 && cur.Revision > 0 && state.Revision <= cur.Revision {
+		return false, nil
+	}
+	if state.Revision == 0 &&
+		cur.Mode == state.Mode &&
+		cur.CanaryBasisPoints == state.CanaryBasisPoints &&
+		cur.ShadowNonCanary == state.ShadowNonCanary &&
+		cur.UpdatedAt == state.UpdatedAt {
+		return false, nil
+	}
+	if state.PrimaryVersion != "" && cur.Primary.Version != state.PrimaryVersion {
+		return false, fmt.Errorf("unknown primary ruleset version %q (local=%q)", state.PrimaryVersion, cur.Primary.Version)
+	}
+	candidate := cur.Candidate
+	if state.CandidateVersion != "" {
+		if candidate == nil || candidate.Version != state.CandidateVersion {
+			if cur.Primary.Version == state.CandidateVersion {
+				candidate = cur.Primary
+			} else {
+				return false, fmt.Errorf("unknown candidate ruleset version %q", state.CandidateVersion)
+			}
+		}
+	}
+	next := &PolicySnapshot{
+		Primary:           cur.Primary,
+		Candidate:         candidate,
+		Mode:              state.Mode,
+		CanaryBasisPoints: state.CanaryBasisPoints,
+		ShadowNonCanary:   state.ShadowNonCanary,
+		Revision:          state.Revision,
+		UpdatedAt:         state.UpdatedAt,
+	}
+	if err := r.Swap(next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *PolicyRouter) RecordReload(success bool) {

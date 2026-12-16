@@ -171,6 +171,8 @@ func main() {
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
 	degradeSyncInterval := flag.Duration("degrade-sync-interval", 2*time.Second, "Background interval for Redis degrade lease sync (falls back to DEGRADE_SYNC_INTERVAL)")
 	degradeLeaseTTL := flag.Duration("degrade-lease-ttl", 10*time.Second, "Lease TTL for distributed degrade state in Redis (falls back to DEGRADE_LEASE_TTL)")
+	policySyncInterval := flag.Duration("policy-sync-interval", 2*time.Second, "Background interval for Redis policy routing sync (falls back to POLICY_SYNC_INTERVAL)")
+	readyzCheckRedis := flag.Bool("readyz-check-redis", false, "Check Redis connectivity in /readyz (falls back to READYZ_CHECK_REDIS)")
 	ingestMaxInFlight := flag.Int("ingest-max-inflight", 64, "Max concurrent in-flight event ingest writes (falls back to INGEST_MAX_INFLIGHT)")
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
 	shutdownDrainDelay := flag.Duration("shutdown-drain-delay", 0, "Delay after marking /readyz unready before HTTP shutdown (falls back to SHUTDOWN_DRAIN_DELAY)")
@@ -226,6 +228,34 @@ func main() {
 	if resolvedLeaseTTL <= 0 {
 		logger.Error("degrade-lease-ttl must be positive", "value", resolvedLeaseTTL)
 		os.Exit(1)
+	}
+
+	resolvedPolicySyncInterval := *policySyncInterval
+	if !explicitFlags["policy-sync-interval"] {
+		if envVal := resolveFlagOrEnv("", "POLICY_SYNC_INTERVAL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid POLICY_SYNC_INTERVAL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedPolicySyncInterval = parsed
+		}
+	}
+	if resolvedPolicySyncInterval <= 0 {
+		logger.Error("policy-sync-interval must be positive", "value", resolvedPolicySyncInterval)
+		os.Exit(1)
+	}
+
+	resolvedReadyzCheckRedis := *readyzCheckRedis
+	if !explicitFlags["readyz-check-redis"] {
+		if envVal := resolveFlagOrEnv("", "READYZ_CHECK_REDIS"); envVal != "" {
+			parsed, err := strconv.ParseBool(envVal)
+			if err != nil {
+				logger.Error("invalid READYZ_CHECK_REDIS", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedReadyzCheckRedis = parsed
+		}
 	}
 
 	resolvedShutdownDrainDelay := *shutdownDrainDelay
@@ -534,6 +564,8 @@ func main() {
 	var redisFP *redisadapter.FeatureProvider
 	var redisClient *redisadapter.Client
 	var leaseSyncer degrade.ClusterLeaseSyncer
+	var policyRoutingStore engine.PolicyRoutingStore
+	var ssfReplayStore ssf.ReplayStore
 	var ingestor *feature.Ingestor
 	var ssfSignals ssf.SignalStore
 	var ssfInvalidator ssf.CacheInvalidator
@@ -589,12 +621,16 @@ func main() {
 		ssfInvalidator = redisFP
 		dbscInvalidator = redisFP
 		leaseSyncer = redisadapter.NewDegradeLeaseStore(client)
+		policyRoutingStore = redisadapter.NewPolicyRoutingStore(client)
+		idempStore := redisadapter.NewIdempStore(client)
+		ssfReplayStore = idempStore
 		winBackend := redisadapter.NewWindowBackend(client)
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
-			Backend:     winBackend,
-			HLL:         winBackend,
-			Invalidator: redisFP,
-			MaxInFlight: maxInFlight,
+			Backend:          winBackend,
+			HLL:              winBackend,
+			Invalidator:      redisFP,
+			IdempotencyStore: idempStore,
+			MaxInFlight:      maxInFlight,
 		})
 		logger.Info("redis feature provider enabled", "addr", rAddr)
 	} else {
@@ -668,6 +704,9 @@ func main() {
 		logger.Error("invalid policy routing config", "err", err)
 		os.Exit(1)
 	}
+	if policyRoutingStore != nil {
+		syncPolicyRoutingOnce(context.Background(), svc.Router(), policyRoutingStore, logger)
+	}
 
 	dbscVerifier := dbsc.NewVerifier(dbsc.Config{
 		Store:        dbscStore,
@@ -683,6 +722,10 @@ func main() {
 	srv.SetRegFunnel(regFunnelMgr)
 	srv.SetDeviceFP(deviceFPMgr)
 	srv.SetSpaceGuard(spaceGuardMgr)
+	if resolvedReadyzCheckRedis && redisClient != nil {
+		srv.SetReadyCheck(redisClient.Ping)
+		logger.Info("readyz redis connectivity check enabled")
+	}
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
@@ -699,6 +742,9 @@ func main() {
 			os.Exit(1)
 		}
 		adminSrv.SetDegradeCoordinator(coord)
+		if policyRoutingStore != nil {
+			adminSrv.SetPolicyRoutingStore(policyRoutingStore)
+		}
 		srv.AddMetricsSource(adminSrv.PrometheusMetrics)
 		adminHTTPSrv = &http.Server{
 			Addr:              resolvedAdminAddr,
@@ -772,6 +818,7 @@ func main() {
 			ExpectedAudience: *ssfAudience,
 			Verifier:         verifier,
 			Sink:             multiSink,
+			ReplayStore:      ssfReplayStore,
 		})
 		srv.SetSSFReceiver(rx)
 		logger.Info("ssf receiver enabled",
@@ -800,6 +847,23 @@ func main() {
 					return
 				case <-ticker.C:
 					coord.SyncOnce(syncCtx)
+				}
+			}
+		}()
+	}
+	if policyRoutingStore != nil {
+		logger.Info("distributed policy routing sync enabled",
+			"sync_interval", resolvedPolicySyncInterval.String(),
+		)
+		go func() {
+			ticker := time.NewTicker(resolvedPolicySyncInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-syncCtx.Done():
+					return
+				case <-ticker.C:
+					syncPolicyRoutingOnce(syncCtx, svc.Router(), policyRoutingStore, logger)
 				}
 			}
 		}()
@@ -921,5 +985,26 @@ func main() {
 		if err := redisClient.Close(); err != nil {
 			logger.Error("redis client close error", "err", err)
 		}
+	}
+}
+
+func syncPolicyRoutingOnce(ctx context.Context, router *engine.PolicyRouter, store engine.PolicyRoutingStore, logger *slog.Logger) {
+	loadCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	state, ok, err := store.Load(loadCtx)
+	if err != nil {
+		logger.Warn("policy routing sync load failed", "err", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	applied, err := router.ApplyRoutingState(state)
+	if err != nil {
+		logger.Warn("policy routing sync apply failed", "mode", state.Mode, "revision", state.Revision, "err", err)
+		return
+	}
+	if applied {
+		logger.Info("policy routing synced from redis", "mode", state.Mode, "canary_bp", state.CanaryBasisPoints, "revision", state.Revision)
 	}
 }

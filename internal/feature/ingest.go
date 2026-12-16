@@ -110,10 +110,15 @@ type CacheInvalidator interface {
 	Invalidate(tenantID, subjectID, eventType string)
 }
 
+type IdempotencyStore interface {
+	Claim(ctx context.Context, tenant, eventID string, ttl time.Duration) (claimed bool, err error)
+}
+
 type IngestorConfig struct {
 	Backend            CounterBackend
 	HLL                HLLBackend
 	Invalidator        CacheInvalidator
+	IdempotencyStore   IdempotencyStore
 	MaxInFlight        int
 	WriteTimeout       time.Duration
 	IdempotencyTTL     time.Duration
@@ -131,6 +136,7 @@ type Ingestor struct {
 	backend      CounterBackend
 	hll          HLLBackend
 	invalidator  CacheInvalidator
+	idempStore   IdempotencyStore
 	sem          chan struct{}
 	writeTimeout time.Duration
 	idempTTL     time.Duration
@@ -174,6 +180,7 @@ func NewIngestor(cfg IngestorConfig) *Ingestor {
 		backend:      cfg.Backend,
 		hll:          cfg.HLL,
 		invalidator:  cfg.Invalidator,
+		idempStore:   cfg.IdempotencyStore,
 		sem:          make(chan struct{}, maxInFlight),
 		writeTimeout: writeTimeout,
 		idempTTL:     idempTTL,
@@ -182,6 +189,13 @@ func NewIngestor(cfg IngestorConfig) *Ingestor {
 		idemp:        make(map[string]idempotencyEntry),
 		duration:     metrics.NewHistogram(metrics.DefaultLatencyBuckets),
 	}
+}
+
+func (g *Ingestor) SetIdempotencyStore(store IdempotencyStore) {
+	if g == nil {
+		return
+	}
+	g.idempStore = store
 }
 
 func (g *Ingestor) Ingest(ctx context.Context, raw IngestEvent) (IngestResult, error) {
@@ -211,6 +225,22 @@ func (g *Ingestor) Ingest(ctx context.Context, raw IngestEvent) (IngestResult, e
 	if cached, ok := g.lookupIdempotent(idempKey, now); ok {
 		g.duplicate.Add(1)
 		return cached, nil
+	}
+
+	if g.idempStore != nil {
+		claimCtx, claimCancel := context.WithTimeout(ctx, g.writeTimeout)
+		claimed, claimErr := g.idempStore.Claim(claimCtx, ev.TenantID, ev.EventID, g.idempTTL)
+		claimCancel()
+		if claimErr == nil && !claimed {
+			spec := LookupWindowSpec(ev.EventType)
+			g.duplicate.Add(1)
+			return IngestResult{
+				EventID:    ev.EventID,
+				FeatureKey: spec.FeatureKey,
+				WindowSec:  spec.WindowSec,
+				Duplicate:  true,
+			}, nil
+		}
 	}
 
 	if g.backend == nil {

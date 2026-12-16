@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
 type mockRESPServer struct {
@@ -158,10 +160,25 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 			} else if len(args) < 3 {
 				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")
 			} else {
+				nx := false
+				for i := 3; i < len(args); i++ {
+					opt := strings.ToUpper(args[i])
+					if opt == "NX" {
+						nx = true
+					} else if opt == "EX" && i+1 < len(args) {
+						i++
+					}
+				}
 				s.mu.Lock()
-				s.kv[args[1]] = args[2]
-				s.mu.Unlock()
-				_, _ = w.WriteString("+OK\r\n")
+				_, exists := s.kv[args[1]]
+				if nx && exists {
+					s.mu.Unlock()
+					_, _ = w.WriteString("$-1\r\n")
+				} else {
+					s.kv[args[1]] = args[2]
+					s.mu.Unlock()
+					_, _ = w.WriteString("+OK\r\n")
+				}
 			}
 		case "EXPIRE":
 			if !authed {
@@ -707,5 +724,82 @@ func TestWindowBackendAddHLLAndFeatureProviderHLLFetch(t *testing.T) {
 	}
 	if got1Fresh["login_fail_cnt_uid"] != int64(2) || got1Fresh["login_fail_accounts_ip24"] != int64(9) {
 		t.Fatalf("expected fresh HLL value 9 after invalidate, got %+v", got1Fresh)
+	}
+}
+
+func TestFeatureProviderLiveSSFAndDBSCBypassL1Cache(t *testing.T) {
+	srv := startMockRESPServer(t, "", 3)
+	defer srv.Close()
+
+	client := NewClient(srv.Addr(), "", 0)
+	defer func() { _ = client.Close() }()
+
+	now := time.Unix(1700000000, 0)
+	ssfStore := ssf.NewMemorySignalStore()
+	dbscStore := dbsc.NewMemoryStore()
+
+	// Seed a bound DBSC session initially.
+	if err := dbscStore.BindSession(context.Background(), dbsc.BoundSession{
+		TenantID:  "t_live",
+		SessionID: "sess_live",
+		SubjectID: "u_live",
+		ExpiresAt: now.Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+
+	fp := NewFeatureProvider(Config{
+		Runner:     client,
+		SSFSignals: ssfStore,
+		DBSCStore:  dbscStore,
+		CacheTTL:   2 * time.Second,
+		NowFunc:    func() time.Time { return now },
+	})
+
+	req := service.DecideRequest{
+		TenantID:  "t_live",
+		SubjectID: "u_live",
+		EventType: "session.refresh",
+		SID:       "sess_live",
+	}
+
+	// 1. Initial Fetch populates 2s L1 cache.
+	got1, err := fp.Fetch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("initial Fetch failed: %v", err)
+	}
+	if got1["dbsc_bound"] != true {
+		t.Fatalf("expected dbsc_bound=true initially, got %+v", got1)
+	}
+	if _, hasSSF := got1["ssf_session_revoked"]; hasSSF {
+		t.Fatalf("expected no ssf_session_revoked initially, got %+v", got1)
+	}
+
+	// 2. Immediately write SSF compromise signal and revoke DBSC session (without advancing clock or invalidating L1 cache).
+	if err := ssfStore.SetSignal(context.Background(), "t_live", "u_live", ssf.SignalRISCCompromised, 300, now.Unix()); err != nil {
+		t.Fatalf("SetSignal: %v", err)
+	}
+	if err := dbscStore.RevokeSession(context.Background(), "t_live", "sess_live"); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+
+	// 3. Immediate next Fetch (<50ms, L1 cache hit on window counter) must reflect both changes.
+	start := time.Now()
+	got2, err := fp.Fetch(context.Background(), req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("second Fetch failed: %v", err)
+	}
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("expected L1 cache hit fetch <50ms, took %s", elapsed)
+	}
+	if got2["ssf_session_revoked"] != true || got2["ssf_account_compromised"] != true {
+		t.Fatalf("expected live SSF flags immediately on next Fetch, got %+v", got2)
+	}
+	if _, stillBound := got2["dbsc_bound"]; stillBound {
+		t.Fatalf("expected dbsc_bound to be cleared immediately after revocation, got %+v", got2)
+	}
+	if fp.cacheHitCount.Load() != 1 {
+		t.Fatalf("expected cacheHitCount=1, got %d", fp.cacheHitCount.Load())
 	}
 }

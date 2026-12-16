@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -433,5 +435,83 @@ func TestAdminServerDegradeLifecycleAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(metrics, `risk_admin_degrade_change_total{outcome="rejected"} 4`) {
 		t.Fatalf("expected degrade rejected=4 in metrics:\n%s", metrics)
+	}
+}
+
+type stubRoutingStore struct {
+	mu    sync.Mutex
+	state engine.PolicyRoutingState
+	has   bool
+	err   error
+	saves int
+}
+
+func (s *stubRoutingStore) Save(_ context.Context, st engine.PolicyRoutingState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saves++
+	if s.err != nil {
+		return s.err
+	}
+	s.state = st
+	s.has = true
+	return nil
+}
+
+func (s *stubRoutingStore) Load(_ context.Context) (engine.PolicyRoutingState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return engine.PolicyRoutingState{}, false, s.err
+	}
+	return s.state, s.has, nil
+}
+
+func TestAdminServerRoutingStoreSyncAndFailOpen(t *testing.T) {
+	router := newTestRouter(t, true)
+	adminSrv, err := NewAdminServer(router, "admin-tok", discardLogger())
+	if err != nil {
+		t.Fatalf("NewAdminServer: %v", err)
+	}
+	store := &stubRoutingStore{}
+	adminSrv.SetPolicyRoutingStore(store)
+	h := adminSrv.Handler()
+
+	// 1. Successful PUT persists to store and reports clusterSynced=true.
+	req := httptest.NewRequest(http.MethodPut, "/admin/v1/policy/routing", strings.NewReader(`{"mode":"canary","canaryPct":30,"actor":"ops"}`))
+	req.Header.Set("Authorization", "Bearer admin-tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT canary expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var view RoutingStateView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode view: %v", err)
+	}
+	if view.ClusterSynced == nil || !*view.ClusterSynced {
+		t.Fatalf("expected clusterSynced=true, got %+v", view.ClusterSynced)
+	}
+	if view.Revision <= 0 || store.state.Revision != view.Revision || store.state.CanaryBasisPoints != 3000 {
+		t.Fatalf("expected persisted state matching view, got store=%+v view=%+v", store.state, view)
+	}
+
+	// 2. Store failure on rollback still swaps locally (fail-open) and reports clusterSynced=false.
+	store.mu.Lock()
+	store.err = errors.New("redis down")
+	store.mu.Unlock()
+
+	rb := httptest.NewRequest(http.MethodPost, "/admin/v1/policy/rollback", strings.NewReader(`{"actor":"oncall"}`))
+	rb.Header.Set("Authorization", "Bearer admin-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, rb)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST rollback expected 200 even on store error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode rollback view: %v", err)
+	}
+	if view.Mode != engine.ModePrimaryOnly || view.ClusterSynced == nil || *view.ClusterSynced {
+		t.Fatalf("expected primary_only and clusterSynced=false, got %+v", view)
 	}
 }

@@ -197,6 +197,12 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		if ok && now.Before(entry.expiresAt) {
 			p.cacheHitCount.Add(1)
 			base := cloneFeatures(entry.values)
+			if err := p.applySSF(ctx, req, now.Unix(), base); err != nil {
+				return nil, err
+			}
+			if err := p.applyDBSC(ctx, req, sessionID, now.Unix(), base); err != nil {
+				return nil, err
+			}
 			if eventType == "agent.tool_call" && p.agentGov != nil {
 				assessCtx, assessCancel := context.WithTimeout(ctx, p.sourceTimeout)
 				depth, escalated, approved, assessErr := p.agentGov.AssessToolCall(assessCtx, req.TenantID, req.SubjectID, req.Payload)
@@ -234,19 +240,6 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		hllKeys := feature.HLLBucketKeys(req.TenantID, hllGroup, hllSpec.FeatureKey, hllSpec, now.Unix())
 		hllVal, err = p.runner.EvalInt(fetchCtx, feature.RedisHLLWindowCountLua, hllKeys)
 	}
-	var ssfLevel ssf.SignalLevel
-	if err == nil && p.ssfSignals != nil && req.SubjectID != "" {
-		ssfLevel, err = p.ssfSignals.GetSignal(fetchCtx, req.TenantID, req.SubjectID, now.Unix())
-	}
-	var dbscBound bool
-	if err == nil && p.dbscStore != nil && sessionID != "" {
-		sess, ok, dbscErr := p.dbscStore.GetSession(fetchCtx, req.TenantID, sessionID, now.Unix())
-		if dbscErr != nil {
-			err = dbscErr
-		} else if ok && (req.SubjectID == "" || sess.SubjectID == "" || sess.SubjectID == req.SubjectID) {
-			dbscBound = true
-		}
-	}
 	elapsed := p.nowFunc().Sub(start)
 	if elapsed < 0 {
 		elapsed = 0
@@ -267,16 +260,6 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 	if hasHLLSpec && hllGroup != "" {
 		fetched[hllSpec.FeatureKey] = hllVal
 	}
-	switch ssfLevel {
-	case ssf.SignalCAEPChallenge:
-		fetched["ssf_session_revoked"] = true
-	case ssf.SignalRISCCompromised:
-		fetched["ssf_session_revoked"] = true
-		fetched["ssf_account_compromised"] = true
-	}
-	if dbscBound {
-		fetched["dbsc_bound"] = true
-	}
 	if p.cacheTTL > 0 {
 		p.cacheMu.Lock()
 		p.cache[cacheKey] = cacheEntry{
@@ -286,6 +269,12 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 		p.cacheMu.Unlock()
 	}
 
+	if err := p.applySSF(ctx, req, now.Unix(), fetched); err != nil {
+		return nil, err
+	}
+	if err := p.applyDBSC(ctx, req, sessionID, now.Unix(), fetched); err != nil {
+		return nil, err
+	}
 	if eventType == "agent.tool_call" && p.agentGov != nil {
 		depth, escalated, approved, assessErr := p.agentGov.AssessToolCall(fetchCtx, req.TenantID, req.SubjectID, req.Payload)
 		if assessErr != nil {
@@ -438,4 +427,40 @@ func (p *FeatureProvider) applySpaceGuard(ctx context.Context, eventType string,
 	sgCtx, sgCancel := context.WithTimeout(ctx, p.sourceTimeout)
 	defer sgCancel()
 	return service.ApplySpaceGuard(sgCtx, p.spaceGuard, req, out)
+}
+
+func (p *FeatureProvider) applySSF(ctx context.Context, req service.DecideRequest, nowUnix int64, out map[string]any) error {
+	if p == nil || p.ssfSignals == nil || req.SubjectID == "" {
+		return nil
+	}
+	ssfCtx, cancel := context.WithTimeout(ctx, p.sourceTimeout)
+	defer cancel()
+	ssfLevel, err := p.ssfSignals.GetSignal(ssfCtx, req.TenantID, req.SubjectID, nowUnix)
+	if err != nil {
+		return err
+	}
+	switch ssfLevel {
+	case ssf.SignalCAEPChallenge:
+		out["ssf_session_revoked"] = true
+	case ssf.SignalRISCCompromised:
+		out["ssf_session_revoked"] = true
+		out["ssf_account_compromised"] = true
+	}
+	return nil
+}
+
+func (p *FeatureProvider) applyDBSC(ctx context.Context, req service.DecideRequest, sessionID string, nowUnix int64, out map[string]any) error {
+	if p == nil || p.dbscStore == nil || sessionID == "" {
+		return nil
+	}
+	dbscCtx, cancel := context.WithTimeout(ctx, p.sourceTimeout)
+	defer cancel()
+	sess, ok, err := p.dbscStore.GetSession(dbscCtx, req.TenantID, sessionID, nowUnix)
+	if err != nil {
+		return err
+	}
+	if ok && (req.SubjectID == "" || sess.SubjectID == "" || sess.SubjectID == req.SubjectID) {
+		out["dbsc_bound"] = true
+	}
+	return nil
 }

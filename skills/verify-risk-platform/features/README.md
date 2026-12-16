@@ -32,4 +32,6 @@ User-facing journeys verified against real compiled binaries:
 
 22. K8s graceful shutdown Endpoints drain delay & Redis Cluster compatibility (`k8s-p0-redis-cluster-drain.md`): verifies `RESPClient` per-address TCP pooling, stale connection retry, `EVALSHA`/`NOSCRIPT` fallback, `MOVED`/`ASK` cluster routing, `{hash_tag}` slot safety & zero undeclared Lua keys (`cluster_safety_test.go`), and `-shutdown-drain-delay` (`SIGTERM` -> `/readyz=503`, `/healthz=200` during drain, clean exit).
 
+23. K8s P1 multi-replica distributed routing sync, `SET NX EX` idempotency & live revocation (`k8s-p1-distributed-routing-idemp.md`): verifies `risk:policy:routing` two-replica `PUT /admin/v1/policy/routing` & `POST /admin/v1/policy/rollback` convergence (`-policy-sync-interval`), cross-Pod `SET NX EX` ingest `eventId` deduplication & SSF `jti` replay blocking (`IdempStore`), live `SSFSignals`/`DBSCStore` evaluation bypassing the 2s L1 cache, and `-readyz-check-redis` (`200` healthy / `503` unreachable).
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

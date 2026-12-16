@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -35,6 +36,8 @@ type HTTPServer struct {
 	spaceGuard     *spaceguard.Manager
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
+	readyCheckMu   sync.RWMutex
+	readyCheck     func(ctx context.Context) error
 	metricsMu      sync.RWMutex
 	metricsSources []func() string
 }
@@ -51,6 +54,12 @@ func NewHTTPServer(svc *service.RiskDecideService) *HTTPServer {
 
 func (s *HTTPServer) SetReady(v bool) {
 	s.ready.Store(v)
+}
+
+func (s *HTTPServer) SetReadyCheck(fn func(ctx context.Context) error) {
+	s.readyCheckMu.Lock()
+	s.readyCheck = fn
+	s.readyCheckMu.Unlock()
 }
 
 func (s *HTTPServer) SetSSFReceiver(rx *ssf.Receiver) {
@@ -720,10 +729,27 @@ func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
-func (s *HTTPServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+func (s *HTTPServer) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if !s.ready.Load() {
 		http.Error(w, `{"status":"not_ready"}`, http.StatusServiceUnavailable)
 		return
+	}
+	s.readyCheckMu.RLock()
+	check := s.readyCheck
+	s.readyCheckMu.RUnlock()
+	if check != nil {
+		checkCtx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		err := check(checkCtx)
+		cancel()
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status": "not_ready",
+				"reason": "dependency_unavailable",
+			})
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ready"}`))
