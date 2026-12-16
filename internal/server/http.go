@@ -13,6 +13,7 @@ import (
 
 	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
+	"github.com/chinwe/risk-platform/internal/devicefp"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
@@ -29,6 +30,7 @@ type HTTPServer struct {
 	dbsc           *dbsc.Verifier
 	agentGov       *agentgov.Governor
 	regFunnel      *regfunnel.Manager
+	deviceFP       *devicefp.Manager
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -69,6 +71,10 @@ func (s *HTTPServer) SetRegFunnel(mgr *regfunnel.Manager) {
 	s.regFunnel = mgr
 }
 
+func (s *HTTPServer) SetDeviceFP(mgr *devicefp.Manager) {
+	s.deviceFP = mgr
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -95,6 +101,8 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/auth/reg/otp/issue", s.handleRegOTPIssue)
 	mux.HandleFunc("POST /v1/auth/reg/otp/verify", s.handleRegOTPVerify)
 	mux.HandleFunc("POST /v1/auth/reg/stage/consume", s.handleRegStageConsume)
+	mux.HandleFunc("POST /v1/device/fingerprint/resolve", s.handleDeviceFPResolve)
+	mux.HandleFunc("GET /v1/device/fingerprint/{id}", s.handleDeviceFPGet)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -555,6 +563,53 @@ func writeRegFunnelError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (s *HTTPServer) handleDeviceFPResolve(w http.ResponseWriter, r *http.Request) {
+	if s.deviceFP == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var in devicefp.FingerprintInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	res, err := s.deviceFP.IngestAndResolve(r.Context(), in)
+	if err != nil {
+		if errors.Is(err, devicefp.ErrInvalidRequest) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "devicefp_unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (s *HTTPServer) handleDeviceFPGet(w http.ResponseWriter, r *http.Request) {
+	if s.deviceFP == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	tenantID := r.URL.Query().Get("tenantId")
+	prof, ok, err := s.deviceFP.GetProfile(r.Context(), tenantID, id)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "devicefp_unavailable")
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(prof)
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -590,6 +645,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.regFunnel != nil {
 		_, _ = w.Write([]byte(s.regFunnel.PrometheusMetrics()))
+	}
+	if s.deviceFP != nil {
+		_, _ = w.Write([]byte(s.deviceFP.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))

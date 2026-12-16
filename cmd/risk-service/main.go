@@ -23,6 +23,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
+	"github.com/chinwe/risk-platform/internal/devicefp"
 	"github.com/chinwe/risk-platform/internal/engine"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
@@ -161,6 +162,8 @@ func main() {
 	regOTPPepper := flag.String("reg-otp-pepper", "", "HMAC-SHA256 pepper for zero-plaintext registration OTPs (falls back to REG_OTP_PEPPER)")
 	regStageTTL := flag.Duration("reg-stage-ttl", 10*time.Minute, "TTL for Email->SMS registration stage tokens (falls back to REG_STAGE_TTL)")
 	regOTPTTL := flag.Duration("reg-otp-ttl", 5*time.Minute, "TTL for registration OTP codes (falls back to REG_OTP_TTL)")
+	deviceFPMergeThreshold := flag.Float64("devicefp-merge-threshold", 0.70, "Similarity threshold for fuzzy device fingerprint merge (falls back to DEVICEFP_MERGE_THRESHOLD)")
+	deviceFPForkWindow := flag.Duration("devicefp-fork-window", 30*time.Minute, "Time window for device hardware fork clone detection (falls back to DEVICEFP_FORK_WINDOW)")
 	redisAddr := flag.String("redis-addr", "", "Redis server address for sliding-window features (falls back to REDIS_ADDR)")
 	redisPassword := flag.String("redis-password", "", "Redis AUTH password (falls back to REDIS_PASSWORD)")
 	replicaID := flag.String("replica-id", "", "Replica identifier for distributed degrade lease sync (falls back to REPLICA_ID, default hostname-pid)")
@@ -355,6 +358,38 @@ func main() {
 		os.Exit(1)
 	}
 
+	resolvedDeviceFPMergeThreshold := *deviceFPMergeThreshold
+	if !explicitFlags["devicefp-merge-threshold"] {
+		if envVal := resolveFlagOrEnv("", "DEVICEFP_MERGE_THRESHOLD"); envVal != "" {
+			parsed, err := strconv.ParseFloat(envVal, 64)
+			if err != nil {
+				logger.Error("invalid DEVICEFP_MERGE_THRESHOLD", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedDeviceFPMergeThreshold = parsed
+		}
+	}
+	if math.IsNaN(resolvedDeviceFPMergeThreshold) || math.IsInf(resolvedDeviceFPMergeThreshold, 0) || resolvedDeviceFPMergeThreshold <= 0 || resolvedDeviceFPMergeThreshold > 1 {
+		logger.Error("devicefp-merge-threshold out of range (0, 1]", "value", resolvedDeviceFPMergeThreshold)
+		os.Exit(1)
+	}
+
+	resolvedDeviceFPForkWindow := *deviceFPForkWindow
+	if !explicitFlags["devicefp-fork-window"] {
+		if envVal := resolveFlagOrEnv("", "DEVICEFP_FORK_WINDOW"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DEVICEFP_FORK_WINDOW", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedDeviceFPForkWindow = parsed
+		}
+	}
+	if resolvedDeviceFPForkWindow <= 0 {
+		logger.Error("devicefp-fork-window must be positive", "value", resolvedDeviceFPForkWindow)
+		os.Exit(1)
+	}
+
 	maxInFlight := *ingestMaxInFlight
 	if !explicitFlags["ingest-max-inflight"] {
 		if envVal := resolveFlagOrEnv("", "INGEST_MAX_INFLIGHT"); envVal != "" {
@@ -472,6 +507,8 @@ func main() {
 	var agentGov *agentgov.Governor
 	var regFunnelStore regfunnel.Store
 	var regFunnelMgr *regfunnel.Manager
+	var deviceFPStore devicefp.Store
+	var deviceFPMgr *devicefp.Manager
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
 		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
@@ -499,6 +536,13 @@ func main() {
 			StageTTL: resolvedRegStageTTL,
 		})
 		redisFP.SetRegFunnel(regFunnelMgr)
+		deviceFPStore = redisadapter.NewDeviceFPStore(client)
+		deviceFPMgr = devicefp.NewManager(devicefp.Config{
+			Store:          deviceFPStore,
+			MergeThreshold: resolvedDeviceFPMergeThreshold,
+			ForkWindow:     resolvedDeviceFPForkWindow,
+		})
+		redisFP.SetDeviceFP(deviceFPMgr)
 		fp = redisFP
 		ssfInvalidator = redisFP
 		dbscInvalidator = redisFP
@@ -533,6 +577,13 @@ func main() {
 			StageTTL: resolvedRegStageTTL,
 		})
 		winFP.SetRegFunnel(regFunnelMgr)
+		deviceFPStore = devicefp.NewMemoryStore()
+		deviceFPMgr = devicefp.NewManager(devicefp.Config{
+			Store:          deviceFPStore,
+			MergeThreshold: resolvedDeviceFPMergeThreshold,
+			ForkWindow:     resolvedDeviceFPForkWindow,
+		})
+		winFP.SetDeviceFP(deviceFPMgr)
 		fp = winFP
 		ingestor = feature.NewIngestor(feature.IngestorConfig{
 			Backend:     memWin,
@@ -585,6 +636,7 @@ func main() {
 	srv.SetDBSCVerifier(dbscVerifier)
 	srv.SetAgentGovernor(agentGov)
 	srv.SetRegFunnel(regFunnelMgr)
+	srv.SetDeviceFP(deviceFPMgr)
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)

@@ -1,0 +1,41 @@
+id: R-16
+name: DEVICE_CLONE_DETECTED
+version: 1
+status: active
+owner: risk-team
+threats: [AT1-5.1, AT1-5.2]
+desc: 终端双轨指纹克隆与分叉检测：检测到单调计数器回滚或短窗内多硬件锚点分叉时立即阻断登录
+
+when:
+  event: auth.login
+
+features:
+  - dev_clone_suspected
+
+expr: "dev_clone_suspected == true"
+
+priority: 99
+score: 95
+decision: REJECT
+short_circuit: true
+category: DEVICE_RISK
+evidence_required: 2
+
+action:
+  - force_logout: { scope: session }
+  - revoke_ticket: { scope: all }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: 检测到克隆分叉或单调计数器回滚触发阻断
+    kind: hit
+    given: { dev_clone_suspected: true }
+    expect: REJECT
+  - name: 正常设备或单组件更换模糊合并放行
+    kind: miss
+    given: { dev_clone_suspected: false }
+    expect: PASS
+  - name: 特征缺失回落默认值 false 边界放行
+    kind: boundary
+    given: { dev_clone_suspected: false }
+    expect: PASS
