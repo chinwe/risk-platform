@@ -26,4 +26,6 @@ User-facing journeys verified against real compiled binaries:
 
 19. Registration anti-abuse funnel, dual-slot OTP & dynamic slider captcha (`reg-funnel-otp-captcha.md`): verifies `R-14` (`REG_SMS_STAGE_BYPASS`) stage bypass `REJECT`, `R-15` (`REG_CAPTCHA_REQUIRED`) first-send/resend dynamic exemption (`CHALLENGE -> PASS -> CHALLENGE`), `POST /v1/auth/reg/otp/{issue,verify}` dual-slot grace window & 5-attempt burn (`429`), `regStageToken` IP/device binding (`PASS` vs drift `REJECT`), `POST /v1/auth/reg/stage/consume`, and `risk_regfunnel_ops_total` metrics.
 
+20. Dual-track device fingerprint fuzzy merge & clone fork detection (`device-fp-clone-detection.md`): verifies `POST /v1/device/fingerprint/resolve` & `GET /v1/device/fingerprint/{id}`, benign single-disk replacement fuzzy merge (`merged=true`, `PASS`), monotonic counter rollback (`counter_rollback`) & 2+ anchor hardware fork (`hardware_fork`) detection flipping `auth.login` to `REJECT` (`R-16`), and `risk_devicefp_ops_total` metrics.
+
 Every journey runs inside `./scripts/verify.sh`. Keep this map updated whenever endpoints, rule gates, or probe exit semantics change.

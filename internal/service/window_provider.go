@@ -7,6 +7,7 @@ import (
 
 	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
+	"github.com/chinwe/risk-platform/internal/devicefp"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/ssf"
@@ -21,6 +22,7 @@ type WindowFeatureProvider struct {
 	dbscStore  dbsc.Store
 	agentGov   *agentgov.Governor
 	regFunnel  *regfunnel.Manager
+	deviceFP   *devicefp.Manager
 	nowFunc    func() time.Time
 }
 
@@ -62,6 +64,13 @@ func (p *WindowFeatureProvider) SetRegFunnel(mgr *regfunnel.Manager) {
 	p.regFunnel = mgr
 }
 
+func (p *WindowFeatureProvider) SetDeviceFP(mgr *devicefp.Manager) {
+	if p == nil {
+		return
+	}
+	p.deviceFP = mgr
+}
+
 func PayloadString(payload map[string]any, key string) string {
 	if payload == nil {
 		return ""
@@ -70,6 +79,50 @@ func PayloadString(payload map[string]any, key string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+func payloadInt64(payload map[string]any, key string) int64 {
+	if payload == nil {
+		return 0
+	}
+	switch v := payload[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func ExtractDeviceFPInput(tenantID string, payload map[string]any) (string, *devicefp.FingerprintInput) {
+	if payload == nil {
+		return "", nil
+	}
+	devID := PayloadString(payload, "deviceId")
+	if devID == "" {
+		devID = PayloadString(payload, "did")
+	}
+	var fpIn *devicefp.FingerprintInput
+	if raw, ok := payload["deviceFingerprint"].(map[string]any); ok && raw != nil {
+		in := devicefp.FingerprintInput{
+			TenantID:         tenantID,
+			PopJKT:           PayloadString(raw, "popJkt"),
+			SMBIOSHash:       PayloadString(raw, "smbiosHash"),
+			DiskSNHash:       PayloadString(raw, "diskSnHash"),
+			MachineGUIDHash:  PayloadString(raw, "machineGuidHash"),
+			GPUHash:          PayloadString(raw, "gpuHash"),
+			MonotonicCounter: payloadInt64(raw, "monotonicCounter"),
+			ObservedAt:       payloadInt64(raw, "observedAt"),
+		}
+		if t := PayloadString(raw, "tenantId"); t != "" {
+			in.TenantID = t
+		}
+		fpIn = &in
+	}
+	return devID, fpIn
 }
 
 func ResolveSessionID(req DecideRequest) string {
@@ -159,6 +212,17 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 			devID := PayloadString(req.Payload, "deviceId")
 			if assess, err := p.regFunnel.EvaluateSendCaptcha(ctx, req.TenantID, sessTok, email, ip24, devID); err == nil {
 				out["reg_captcha_required"] = assess.CaptchaRequired
+			}
+		}
+		if p.deviceFP != nil {
+			devID, fpIn := ExtractDeviceFPInput(req.TenantID, req.Payload)
+			if devID != "" || fpIn != nil {
+				if cloneSuspected, sim, resolvedID, err := p.deviceFP.Assess(ctx, req.TenantID, devID, fpIn); err == nil && (resolvedID != "" || fpIn != nil) {
+					out["dev_clone_suspected"] = cloneSuspected
+					if resolvedID != "" {
+						out["dev_fp_similarity"] = sim
+					}
+				}
 			}
 		}
 	}

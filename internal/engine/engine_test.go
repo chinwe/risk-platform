@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 18 {
-		t.Fatalf("expected 18 rules, got %d", len(specs))
+	if len(specs) != 19 {
+		t.Fatalf("expected 19 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
 		t.Fatalf("CompileAll failed on valid R-01..R-10: %v", err)
 	}
-	if len(rs.Rules) != 18 {
-		t.Fatalf("expected 18 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 19 {
+		t.Fatalf("expected 19 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
@@ -919,6 +919,76 @@ func TestRegistrationFunnelRulesR14AndR15(t *testing.T) {
 				SID:       "sid_reg_" + tc.name,
 				TenantID:  "t_A",
 				SubjectID: "u_reg",
+				Features:  tc.features,
+				NowMillis: 1700000000000,
+			})
+			if dec.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (hits=%+v)", tc.wantEffect, dec.Effect, dec.Hits)
+			}
+			if tc.wantRuleID != "" {
+				if dec.ReasonCategory != tc.wantCategory {
+					t.Fatalf("expected category %s, got %s", tc.wantCategory, dec.ReasonCategory)
+				}
+				if len(dec.Hits) == 0 || dec.Hits[0].RuleID != tc.wantRuleID {
+					t.Fatalf("expected hit %s, got %+v", tc.wantRuleID, dec.Hits)
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceCloneDetectionRuleR16(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-13", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	cases := []struct {
+		name         string
+		features     map[string]any
+		wantEffect   model.Effect
+		wantCategory model.ReasonCategory
+		wantRuleID   string
+	}{
+		{
+			name:         "R-16_hit_clone_suspected",
+			features:     map[string]any{"dev_clone_suspected": true},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonDeviceRisk,
+			wantRuleID:   "R-16",
+		},
+		{
+			name:       "R-16_miss_clean_device",
+			features:   map[string]any{"dev_clone_suspected": false},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-16_boundary_missing_feature_fallback",
+			features:   map[string]any{},
+			wantEffect: model.EffectPass,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := eng.Evaluate(EvalInput{
+				EventType: "auth.login",
+				SID:       "sid_devfp_" + tc.name,
+				TenantID:  "t_A",
+				SubjectID: "u_devfp",
 				Features:  tc.features,
 				NowMillis: 1700000000000,
 			})

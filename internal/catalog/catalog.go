@@ -102,6 +102,8 @@ var featureRegistry = map[string]Feature{
 	"reg_stage_valid":         {Key: "reg_stage_valid", Definition: "注册串行漏斗 Email->SMS 阶段令牌是否有效", ImplType: "reg_funnel", Window: "10m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
 	"reg_captcha_required":    {Key: "reg_captcha_required", Definition: "注册发码动态滑块是否强制要求校验", ImplType: "reg_funnel", Window: "10m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: true},
 	"captcha_verified":        {Key: "captcha_verified", Definition: "当前注册请求是否已通过人机滑块验证", ImplType: "captcha_verifier", Window: "request", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"dev_clone_suspected":     {Key: "dev_clone_suspected", Definition: "终端双轨指纹是否检测到克隆分叉或单调计数器回滚", ImplType: "device_fp", Window: "30m", Type: TypeBool, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: false},
+	"dev_fp_similarity":       {Key: "dev_fp_similarity", Definition: "终端双轨指纹槽位加权相似度", ImplType: "device_fp", Window: "request", Type: TypeNumber, Status: StatusActive, FallbackPolicy: FallbackDefault, FallbackValue: 1.0},
 
 	"legacy_ip_reputation": {Key: "legacy_ip_reputation", Definition: "旧版 IP 信誉分（已下线）", ImplType: "mysql_cached", Window: "lifetime", Type: TypeNumber, Status: StatusDeprecated},
 }

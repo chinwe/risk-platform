@@ -19,7 +19,7 @@ check_forbidden_import() {
   fi
 }
 
-for pure_pkg in internal/catalog internal/model internal/degrade internal/engine internal/feature internal/ssf internal/dbsc internal/agentgov internal/regfunnel; do
+for pure_pkg in internal/catalog internal/model internal/degrade internal/engine internal/feature internal/ssf internal/dbsc internal/agentgov internal/regfunnel internal/devicefp; do
   check_forbidden_import "$pure_pkg" "net/http" "pure kernel cannot depend on HTTP transport"
   check_forbidden_import "$pure_pkg" "os/exec" "pure kernel cannot spawn external processes"
   check_forbidden_import "$pure_pkg" "database/sql" "pure kernel cannot perform direct DB I/O"

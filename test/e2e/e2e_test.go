@@ -2875,3 +2875,188 @@ func TestE2E_RegistrationFunnelOTPAndCaptchaExemptionClosedLoop(t *testing.T) {
 		}
 	}
 }
+
+func TestE2E_DeviceFingerprintFuzzyMergeAndCloneDetection(t *testing.T) {
+	srv := startRiskService(t)
+
+	postJSON := func(path string, body any) (int, []byte) {
+		t.Helper()
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", path, err)
+		}
+		resp, err := http.Post(srv.base+path, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("post %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	type resolveResp struct {
+		DeviceID             string  `json:"deviceId"`
+		Matched              bool    `json:"matched"`
+		Merged               bool    `json:"merged"`
+		Similarity           float64 `json:"similarity"`
+		HardwareSlotsChanged int     `json:"hardwareSlotsChanged"`
+		CloneSuspected       bool    `json:"cloneSuspected"`
+		CloneReason          string  `json:"cloneReason"`
+	}
+
+	// 1. Baseline PC device fingerprint registration.
+	code, raw1 := postJSON("/v1/device/fingerprint/resolve", map[string]any{
+		"tenantId":         "t_A",
+		"popJkt":           "jkt-pc-e2e-1",
+		"smbiosHash":       "smbios-e2e-1",
+		"diskSnHash":       "disk-e2e-1",
+		"machineGuidHash":  "mguid-e2e-1",
+		"monotonicCounter": 10,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("baseline resolve expected 200, got %d: %s", code, string(raw1))
+	}
+	var res1 resolveResp
+	if err := json.Unmarshal(raw1, &res1); err != nil {
+		t.Fatalf("unmarshal res1: %v", err)
+	}
+	if res1.DeviceID == "" || res1.CloneSuspected {
+		t.Fatalf("unexpected baseline resolve: %+v", res1)
+	}
+
+	// 2. Single disk replacement fuzzy-merges into same deviceId; auth.login -> PASS.
+	code, raw2 := postJSON("/v1/device/fingerprint/resolve", map[string]any{
+		"tenantId":         "t_A",
+		"popJkt":           "jkt-pc-e2e-1",
+		"smbiosHash":       "smbios-e2e-1",
+		"diskSnHash":       "disk-e2e-2",
+		"machineGuidHash":  "mguid-e2e-1",
+		"monotonicCounter": 11,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("disk swap resolve expected 200, got %d: %s", code, string(raw2))
+	}
+	var res2 resolveResp
+	if err := json.Unmarshal(raw2, &res2); err != nil {
+		t.Fatalf("unmarshal res2: %v", err)
+	}
+	if res2.DeviceID != res1.DeviceID || !res2.Merged || res2.Similarity < 0.70 || res2.CloneSuspected {
+		t.Fatalf("expected fuzzy merge to same deviceId, got %+v", res2)
+	}
+
+	status, rawEvalPass, evalPass := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-devfp-pass",
+		"subjectType": "user",
+		"subjectId":   "u_devfp_1",
+		"tenantId":    "t_A",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-devfp-1",
+		"payload":     map[string]any{"deviceId": res1.DeviceID},
+		"features":    map[string]any{"asn_type": "broadband"},
+	})
+	if status != http.StatusOK || evalPass.Effect != "PASS" {
+		t.Fatalf("expected PASS after benign disk swap, got status=%d resp=%+v raw=%s", status, evalPass, string(rawEvalPass))
+	}
+
+	// 3. Snapshot rollback (monotonicCounter: 5 < 11 on same popJkt) -> counter_rollback.
+	code, raw3 := postJSON("/v1/device/fingerprint/resolve", map[string]any{
+		"tenantId":         "t_A",
+		"popJkt":           "jkt-pc-e2e-1",
+		"smbiosHash":       "smbios-e2e-1",
+		"diskSnHash":       "disk-e2e-2",
+		"machineGuidHash":  "mguid-e2e-1",
+		"monotonicCounter": 5,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("rollback resolve expected 200, got %d: %s", code, string(raw3))
+	}
+	var res3 resolveResp
+	if err := json.Unmarshal(raw3, &res3); err != nil {
+		t.Fatalf("unmarshal res3: %v", err)
+	}
+	if !res3.CloneSuspected || res3.CloneReason != "counter_rollback" {
+		t.Fatalf("expected counter_rollback clone detection, got %+v", res3)
+	}
+
+	// 4. auth.login with flagged deviceId -> REJECT (R-16, DEVICE_RISK).
+	status, rawEvalRej, evalRej := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-devfp-rollback-rej",
+		"subjectType": "user",
+		"subjectId":   "u_devfp_1",
+		"tenantId":    "t_A",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-devfp-2",
+		"payload":     map[string]any{"deviceId": res1.DeviceID},
+		"features":    map[string]any{"asn_type": "broadband"},
+	})
+	if status != http.StatusOK || evalRej.Effect != "REJECT" || evalRej.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected REJECT/DEVICE_RISK on rollback device, got status=%d resp=%+v raw=%s", status, evalRej, string(rawEvalRej))
+	}
+
+	// 5. Second device hardware fork (same popJkt, all 3 core anchors changed within fork window).
+	code, raw4 := postJSON("/v1/device/fingerprint/resolve", map[string]any{
+		"tenantId":         "t_A",
+		"popJkt":           "jkt-pc-e2e-2",
+		"smbiosHash":       "smbios-fork-a",
+		"diskSnHash":       "disk-fork-a",
+		"machineGuidHash":  "mguid-fork-a",
+		"monotonicCounter": 1,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("fork baseline resolve expected 200, got %d: %s", code, string(raw4))
+	}
+	var res4 resolveResp
+	if err := json.Unmarshal(raw4, &res4); err != nil {
+		t.Fatalf("unmarshal res4: %v", err)
+	}
+
+	code, raw5 := postJSON("/v1/device/fingerprint/resolve", map[string]any{
+		"tenantId":         "t_A",
+		"popJkt":           "jkt-pc-e2e-2",
+		"smbiosHash":       "smbios-fork-b",
+		"diskSnHash":       "disk-fork-b",
+		"machineGuidHash":  "mguid-fork-b",
+		"monotonicCounter": 2,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("forked resolve expected 200, got %d: %s", code, string(raw5))
+	}
+	var res5 resolveResp
+	if err := json.Unmarshal(raw5, &res5); err != nil {
+		t.Fatalf("unmarshal res5: %v", err)
+	}
+	if !res5.CloneSuspected || res5.CloneReason != "hardware_fork" {
+		t.Fatalf("expected hardware_fork clone detection, got %+v", res5)
+	}
+
+	status, rawEvalFork, evalFork := postEvaluate(t, srv.base, map[string]any{
+		"requestId":   "e2e-devfp-fork-rej",
+		"subjectType": "user",
+		"subjectId":   "u_devfp_2",
+		"tenantId":    "t_A",
+		"action":      "auth.login",
+		"eventType":   "auth.login",
+		"sid":         "sid-devfp-3",
+		"payload":     map[string]any{"deviceId": res4.DeviceID},
+		"features":    map[string]any{"asn_type": "broadband"},
+	})
+	if status != http.StatusOK || evalFork.Effect != "REJECT" || evalFork.ReasonCategory != "DEVICE_RISK" {
+		t.Fatalf("expected REJECT/DEVICE_RISK on hardware fork device, got status=%d resp=%+v raw=%s", status, evalFork, string(rawEvalFork))
+	}
+
+	// 6. Verify /metrics contains risk_devicefp_ops_total.
+	metricsText := getMetrics(t, srv.base)
+	for _, needle := range []string{
+		`risk_devicefp_ops_total{op="created"} 2`,
+		`risk_devicefp_ops_total{op="merged"} 1`,
+		`risk_devicefp_ops_total{op="clone_counter_rollback"} 1`,
+		`risk_devicefp_ops_total{op="clone_hardware_fork"} 1`,
+		`risk_devicefp_ops_total{op="assessed_clone"} 2`,
+	} {
+		if !strings.Contains(metricsText, needle) {
+			t.Fatalf("expected metric %q in /metrics:\n%s", needle, metricsText)
+		}
+	}
+}

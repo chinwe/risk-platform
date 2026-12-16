@@ -14,6 +14,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/agentgov"
 	"github.com/chinwe/risk-platform/internal/dbsc"
 	"github.com/chinwe/risk-platform/internal/degrade"
+	"github.com/chinwe/risk-platform/internal/devicefp"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
@@ -28,6 +29,7 @@ type Config struct {
 	DBSCStore     dbsc.Store
 	AgentGov      *agentgov.Governor
 	RegFunnel     *regfunnel.Manager
+	DeviceFP      *devicefp.Manager
 	SourceTimeout time.Duration
 	CacheTTL      time.Duration
 	HealthWindow  int
@@ -51,6 +53,7 @@ type FeatureProvider struct {
 	dbscStore     dbsc.Store
 	agentGov      *agentgov.Governor
 	regFunnel     *regfunnel.Manager
+	deviceFP      *devicefp.Manager
 	sourceTimeout time.Duration
 	cacheTTL      time.Duration
 	nowFunc       func() time.Time
@@ -93,6 +96,7 @@ func NewFeatureProvider(cfg Config) *FeatureProvider {
 		dbscStore:     cfg.DBSCStore,
 		agentGov:      cfg.AgentGov,
 		regFunnel:     cfg.RegFunnel,
+		deviceFP:      cfg.DeviceFP,
 		sourceTimeout: timeout,
 		cacheTTL:      cacheTTL,
 		nowFunc:       nowFunc,
@@ -128,6 +132,13 @@ func (p *FeatureProvider) SetRegFunnel(mgr *regfunnel.Manager) {
 		return
 	}
 	p.regFunnel = mgr
+}
+
+func (p *FeatureProvider) SetDeviceFP(mgr *devicefp.Manager) {
+	if p == nil {
+		return
+	}
+	p.deviceFP = mgr
 }
 
 func (p *FeatureProvider) Invalidate(tenantID, subjectID, eventType string) {
@@ -184,6 +195,9 @@ func (p *FeatureProvider) Fetch(ctx context.Context, req service.DecideRequest) 
 				base["agent_hitl_approved"] = approved
 			}
 			if err := p.applyRegFunnel(ctx, eventType, req, base); err != nil {
+				return nil, err
+			}
+			if err := p.applyDeviceFP(ctx, req, base); err != nil {
 				return nil, err
 			}
 			return mergeFeatures(base, req.Features), nil
@@ -370,6 +384,29 @@ func (p *FeatureProvider) applyRegFunnel(ctx context.Context, eventType string, 
 			return err
 		}
 		out["reg_captcha_required"] = assess.CaptchaRequired
+	}
+	return nil
+}
+
+func (p *FeatureProvider) applyDeviceFP(ctx context.Context, req service.DecideRequest, out map[string]any) error {
+	if p == nil || p.deviceFP == nil {
+		return nil
+	}
+	devID, fpIn := service.ExtractDeviceFPInput(req.TenantID, req.Payload)
+	if devID == "" && fpIn == nil {
+		return nil
+	}
+	dfpCtx, dfpCancel := context.WithTimeout(ctx, p.sourceTimeout)
+	defer dfpCancel()
+	cloneSuspected, sim, resolvedID, err := p.deviceFP.Assess(dfpCtx, req.TenantID, devID, fpIn)
+	if err != nil {
+		return err
+	}
+	if resolvedID != "" || fpIn != nil {
+		out["dev_clone_suspected"] = cloneSuspected
+		if resolvedID != "" {
+			out["dev_fp_similarity"] = sim
+		}
 	}
 	return nil
 }
