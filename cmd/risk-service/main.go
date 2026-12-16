@@ -532,7 +532,7 @@ func main() {
 
 	var fp service.FeatureProvider
 	var redisFP *redisadapter.FeatureProvider
-	var respClient *redisadapter.RESPClient
+	var redisClient *redisadapter.Client
 	var leaseSyncer degrade.ClusterLeaseSyncer
 	var ingestor *feature.Ingestor
 	var ssfSignals ssf.SignalStore
@@ -549,8 +549,8 @@ func main() {
 	var spaceGuardMgr *spaceguard.Manager
 	if rAddr := resolveFlagOrEnv(*redisAddr, "REDIS_ADDR"); rAddr != "" {
 		rPass := resolveFlagOrEnv(*redisPassword, "REDIS_PASSWORD")
-		client := redisadapter.NewRESPClient(rAddr, rPass, 500*time.Millisecond)
-		respClient = client
+		client := redisadapter.NewClient(rAddr, rPass, 500*time.Millisecond)
+		redisClient = client
 		ssfSignals = redisadapter.NewSSFSignalStore(client)
 		dbscStore = redisadapter.NewDBSCStore(client)
 		agentApprovalStore = redisadapter.NewAgentApprovalStore(client)
@@ -917,8 +917,8 @@ func main() {
 			logger.Error("audit store close error", "err", err)
 		}
 	}
-	if respClient != nil {
-		if err := respClient.Close(); err != nil {
+	if redisClient != nil {
+		if err := redisClient.Close(); err != nil {
 			logger.Error("redis client close error", "err", err)
 		}
 	}

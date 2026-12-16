@@ -262,7 +262,7 @@ sequenceDiagram
 
 ### Redis 滑动窗口特征适配器（`internal/adapter/redis`）
 
-- **纯标准库 RESP2 客户端（`resp.go`）**：原生实现 RESP2 TCP 协议（支持 `AUTH`、`PING`、`EVAL`），避免引入重型第三方依赖，建连默认超时 `500ms`。
+- **官方 `rueidis` 客户端（`client.go`）**：基于 `github.com/redis/rueidis`（`v1.0.80`）封装，支持单机与原生 Redis/Valkey Cluster（多播/种子节点自动发现 `CLUSTER SLOTS`、`-MOVED`/`-ASK` 路由、auto-pipelining、RESP3 协商与 RESP2 自动降级），建连默认超时 `500ms`，并支持启动期惰性重连与 fail-open。
 - **10s 分桶 Hash Lua 与 1m 分桶 HLL Lua（`internal/feature/sliding_window.go`）**：执行 `RedisBucketedHashIncrLua` 聚合滑动窗口计数并惰性清理过期桶，避免突发流量下 ZSET 内存膨胀；使用 `RedisHLLWindowAddLua`（`PFADD` + `EXPIRE` + `PFCOUNT`）与 `RedisHLLWindowCountLua`（只读 `PFCOUNT`）统计 1 分钟分桶 HyperLogLog 去重基数。`HLLBucketKeys` 通过 `{tenantID:group:featureKey}` Redis Cluster Hash Tag 确保同组所有时间桶落入同一槽位。
 - **统一窗口注册表（`internal/feature/window_registry.go`）**：读写路径共享 `feature.LookupWindowSpec` 与 `feature.WindowKey`（`risk:win:{tenant}:{subject}:{featureKey}`）：
   - `auth.login` -> `login_fail_cnt_uid`（`bucket=10s, window=300s`）
@@ -386,7 +386,7 @@ sequenceDiagram
 | `-ssf-hmac-secret` | `SSF_HMAC_SECRET` | `""` | SSF HS256 验签密钥（非空即启用 `/v1/signals/ssf`） |
 | `-ssf-issuers` | — | `""` | 逗号分隔的允许 SSF Issuer 白名单 |
 | `-ssf-audience` | — | `https://risk-service.local/v1/signals/ssf` | 期望 SSF SET Audience |
-| `-redis-addr` | `REDIS_ADDR` | `""` | Redis TCP 地址（非空即启用 Redis 特征适配层） |
+| `-redis-addr` | `REDIS_ADDR` | `""` | Redis TCP 地址，支持逗号分隔 Cluster 种子节点（非空即启用 Redis 特征适配层） |
 | `-redis-password` | `REDIS_PASSWORD` | `""` | Redis `AUTH` 密码 |
 | `-replica-id` | `REPLICA_ID` | `hostname-pid` | 多副本分布式降级租约成员标识 |
 | `-degrade-sync-interval` | `DEGRADE_SYNC_INTERVAL` | `2s` | Redis 分布式降级租约后台同步周期（必须 `> 0`） |
@@ -510,11 +510,11 @@ sequenceDiagram
 - **Redis Cluster 兼容存储（`internal/adapter/redis/space_grant_store.go`）**：通过共享 `{customerTenant}` hash tag 维护授权键 `risk:space:grant:{customerTenant}:{grantID}` 与索引集合 `risk:space:grant:idx:{customerTenant}:{spaceID}:{granteeSubjectID}`，在 Go 侧通过 `SMEMBERS`/`GET`/`SREM` 检索活跃授权并清理过期/吊销条目。
 - **视频面 HLL 偷窥防御、规则与 HTTP 闭环**：在 `internal/feature/window_registry.go` 注册 `video.live_view` 10m 滑动窗口（`video_live_view_cnt_10m`）与 1m 分桶 10m HLL（`video_distinct_cam_uid_10m`，按 `operatorId`/`subjectId` 聚合不同 `cameraSn`）；新增 `R-17`（`SPACE_CROSS_TENANT_ACCESS_VIOLATION`，无有效授权短路 `REJECT`）、`R-18`（`VIDEO_BULK_CAMERA_SNOOPING`，`>= 15` 台不同摄像头或跨租户关闭隐私遮罩 `CHALLENGE`）及 `R-18-PRO`（`pro_installer` 租户层级将批量阈值提升至 `40`）；开放 `POST /v1/space/grants`、`POST /v1/space/grants/revoke`、`GET /v1/space/grants/{id}` 并暴露 `risk_spaceguard_ops_total` 指标。
 
-### K8s 生产部署与 Redis Cluster 兼容要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`, `internal/adapter/redis/resp.go`）
+### K8s 生产部署与 Redis Cluster 兼容要点（`deploy/Dockerfile`, `deploy/k8s/deployment.yaml`, `internal/adapter/redis/client.go`）
 
 - **容器镜像**：多阶段静态编译（`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`），运行镜像采用 `gcr.io/distroless/static-debian12:nonroot`，最小攻击面运行 `risk-service` 与 `authz-probe`。
 - **资源与 GC 调优**：`requests: 250m CPU / 256Mi`，`limits: 1000m CPU / 512Mi`，显式配置 `GOMEMLIMIT=400MiB` 防止容器 OOMKill。
-- **探针与优雅停机 Endpoints 排空延迟**：`startupProbe`/`readinessProbe` 探测 `/readyz`，`livenessProbe` 探测 `/healthz`；进程收到 `SIGTERM` 后立即调用 `srv.SetReady(false)` 将 `/readyz` 置为 `503`，若配置了 `-shutdown-drain-delay` / `SHUTDOWN_DRAIN_DELAY` 则先等待该排空窗口让 K8s kube-proxy/Ingress 完成 Service Endpoint 摘除，再执行 `httpSrv.Shutdown(ctx)`、JSONL 审计刷盘与 `respClient.Close()`。
-- **RESPClient 连接池、`EVALSHA` 与 Cluster 路由（`internal/adapter/redis/resp.go`）**：按节点地址维护空闲 TCP 连接池（每节点默认上限 16），复用前设置 deadline、异常/EOF 断链自动摘除并透明重建连接重试一次；Lua 脚本优先发送 `EVALSHA` 并在 `-NOSCRIPT` 时自动降级 `EVAL` 缓存；支持最多 3 跳 Redis Cluster `-MOVED` 与 `-ASK`（同连接先发 `ASKING` 再发原命令）重定向并对新节点自动执行 `AUTH`（`SELECT` 仅在 `db > 0` 时发送）。
+- **探针与优雅停机 Endpoints 排空延迟**：`startupProbe`/`readinessProbe` 探测 `/readyz`，`livenessProbe` 探测 `/healthz`；进程收到 `SIGTERM` 后立即调用 `srv.SetReady(false)` 将 `/readyz` 置为 `503`，若配置了 `-shutdown-drain-delay` / `SHUTDOWN_DRAIN_DELAY` 则先等待该排空窗口让 K8s kube-proxy/Ingress 完成 Service Endpoint 摘除，再执行 `httpSrv.Shutdown(ctx)`、JSONL 审计刷盘与 `redisClient.Close()`。
+- **官方 `rueidis`（`v1.0.80`）Cluster 客户端、`EVALSHA` 与惰性建连（`internal/adapter/redis/client.go`）**：通过 `parseSeedAddrs` 解析逗号分隔的 `REDIS_ADDR` 种子节点并传入 `rueidis.ClientOption.InitAddress`，由 `rueidis` 原生完成 `CLUSTER SLOTS` 拓扑发现、`-MOVED`/`-ASK` 路由、auto-pipelining 与 RESP3 协商（RESP2 自动降级，`DisableCache: true`）；Lua 脚本按脚本内容缓存 `*rueidis.Lua`（`rueidis.NewLuaScript`），自动优先 `EVALSHA` 并在 `-NOSCRIPT` 时透明降级 `EVAL`；`NewClient` 采用惰性建连/重连语义，确保 Redis 启动期暂不可达时仍可 fail-open 启动并在恢复后自动连通。
 - **Redis Cluster 槽位安全门禁（`internal/adapter/redis/cluster_safety_test.go`）**：多键 Lua 脚本统一声明 `KEYS[1]`/`KEYS[2]` 并共享 `{hash_tag}`，禁止在 Lua 内使用 `..` 动态拼接未声明的 Redis 键；多槽索引查询统一在 Go 侧按单键扇出并清理过期成员。
 - **弹性伸缩与指标抓取**：HPA 配置 `3..12` 副本（目标 CPU 利用率 `65%`），Pod Annotation 自动对接 Prometheus 抓取 `:8080/metrics`。

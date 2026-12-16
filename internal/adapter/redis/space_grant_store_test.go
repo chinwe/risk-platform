@@ -57,7 +57,7 @@ func TestSpaceGrantStoreLifecycleOverRESP(t *testing.T) {
 	srv.mu.Unlock()
 	defer srv.Close()
 
-	client := NewRESPClient(srv.Addr(), "space-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "space-secret", 500*time.Millisecond)
 	store := NewSpaceGrantStore(client)
 	ctx := context.Background()
 
@@ -113,7 +113,7 @@ func TestSpaceGrantStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewSpaceGrantStore(client)
 	ctx := context.Background()
 

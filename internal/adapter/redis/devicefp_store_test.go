@@ -13,7 +13,7 @@ func TestDeviceFPStoreLifecycleOverRESP(t *testing.T) {
 	srv := startMockRESPServer(t, "devfp-secret", 0)
 	defer srv.Close()
 
-	client := NewRESPClient(srv.Addr(), "devfp-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "devfp-secret", 500*time.Millisecond)
 	store := NewDeviceFPStore(client)
 	ctx := context.Background()
 
@@ -59,7 +59,7 @@ func TestDeviceFPStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewDeviceFPStore(client)
 	ctx := context.Background()
 

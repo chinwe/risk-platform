@@ -403,6 +403,18 @@ func (s *fakeRESPServer) serveConn(c net.Conn) {
 		}
 		cmd := strings.ToUpper(args[0])
 		switch cmd {
+		case "HELLO":
+			_, _ = w.WriteString("-ERR unknown command 'HELLO'\r\n")
+		case "CLIENT":
+			if len(args) > 1 && strings.ToUpper(args[1]) == "ID" {
+				_, _ = w.WriteString(":1\r\n")
+			} else {
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "CLUSTER":
+			_, _ = w.WriteString("-ERR This instance has cluster support disabled\r\n")
+		case "SELECT":
+			_, _ = w.WriteString("+OK\r\n")
 		case "AUTH":
 			if len(args) < 2 || args[1] != s.password {
 				_, _ = w.WriteString("-ERR invalid password\r\n")
@@ -1480,6 +1492,18 @@ func (s *statefulRESPServer) serveConn(c net.Conn) {
 		}
 		cmd := strings.ToUpper(args[0])
 		switch cmd {
+		case "HELLO":
+			_, _ = w.WriteString("-ERR unknown command 'HELLO'\r\n")
+		case "CLIENT":
+			if len(args) > 1 && strings.ToUpper(args[1]) == "ID" {
+				_, _ = w.WriteString(":1\r\n")
+			} else {
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "CLUSTER":
+			_, _ = w.WriteString("-ERR This instance has cluster support disabled\r\n")
+		case "SELECT":
+			_, _ = w.WriteString("+OK\r\n")
 		case "PING":
 			_, _ = w.WriteString("+PONG\r\n")
 		case "EVAL", "EVALSHA":
@@ -2128,6 +2152,18 @@ func startStatefulHLLRESPServer(t *testing.T) (string, func()) {
 					}
 					cmd := strings.ToUpper(args[0])
 					switch cmd {
+					case "HELLO":
+						_, _ = w.WriteString("-ERR unknown command 'HELLO'\r\n")
+					case "CLIENT":
+						if len(args) > 1 && strings.ToUpper(args[1]) == "ID" {
+							_, _ = w.WriteString(":1\r\n")
+						} else {
+							_, _ = w.WriteString("+OK\r\n")
+						}
+					case "CLUSTER":
+						_, _ = w.WriteString("-ERR This instance has cluster support disabled\r\n")
+					case "SELECT":
+						_, _ = w.WriteString("+OK\r\n")
 					case "PING":
 						_, _ = w.WriteString("+PONG\r\n")
 					case "EVAL", "EVALSHA":

@@ -110,6 +110,18 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 		}
 		cmd := strings.ToUpper(args[0])
 		switch cmd {
+		case "HELLO":
+			_, _ = w.WriteString("-ERR unknown command 'HELLO'\r\n")
+		case "CLIENT":
+			if len(args) > 1 && strings.ToUpper(args[1]) == "ID" {
+				_, _ = w.WriteString(":1\r\n")
+			} else {
+				_, _ = w.WriteString("+OK\r\n")
+			}
+		case "CLUSTER":
+			_, _ = w.WriteString("-ERR This instance has cluster support disabled\r\n")
+		case "SELECT":
+			_, _ = w.WriteString("+OK\r\n")
 		case "AUTH":
 			s.authCnt.Add(1)
 			if len(args) < 2 || args[1] != s.password {
@@ -267,6 +279,14 @@ func (s *mockRESPServer) handleConn(c net.Conn) {
 	}
 }
 
+func readRESPLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+}
+
 func readRESPArray(r *bufio.Reader) ([]string, error) {
 	line, err := readRESPLine(r)
 	if err != nil {
@@ -301,16 +321,16 @@ func readRESPArray(r *bufio.Reader) ([]string, error) {
 	return args, nil
 }
 
-func TestRESPClientAndFeatureProviderTCP(t *testing.T) {
+func TestClientAndFeatureProviderTCP(t *testing.T) {
 	srv := startMockRESPServer(t, "s3cr3t", 7)
 	defer srv.Close()
 
-	badClient := NewRESPClient(srv.Addr(), "wrong", 200*time.Millisecond)
+	badClient := NewClient(srv.Addr(), "wrong", 200*time.Millisecond)
 	if err := badClient.Ping(context.Background()); err == nil {
 		t.Fatalf("expected AUTH failure with wrong password")
 	}
 
-	client := NewRESPClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
+	client := NewClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
 	if err := client.Ping(context.Background()); err != nil {
 		t.Fatalf("ping failed: %v", err)
 	}
@@ -494,7 +514,7 @@ func TestWindowBackendIncrementInvalidateAndDegradeIsolation(t *testing.T) {
 	srv := startMockRESPServer(t, "s3cr3t", 0)
 	defer srv.Close()
 
-	client := NewRESPClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
+	client := NewClient(srv.Addr(), "s3cr3t", 200*time.Millisecond)
 	now := time.Unix(1700000000, 0)
 	sm := degrade.NewStateMachine(degrade.StandardPolicy())
 	fp := NewFeatureProvider(Config{

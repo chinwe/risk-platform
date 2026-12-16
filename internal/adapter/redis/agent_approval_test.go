@@ -67,7 +67,7 @@ func TestAgentApprovalStoreLifecycleOverRESP(t *testing.T) {
 	defer srv.Close()
 
 	now := int64(1700000000)
-	client := NewRESPClient(srv.Addr(), "hitl-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "hitl-secret", 500*time.Millisecond)
 	store := NewAgentApprovalStore(client)
 	store.nowFunc = func() time.Time { return time.Unix(now, 0) }
 	ctx := context.Background()
@@ -146,7 +146,7 @@ func TestAgentApprovalStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewAgentApprovalStore(client)
 	ctx := context.Background()
 

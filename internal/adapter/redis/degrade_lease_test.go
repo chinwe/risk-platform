@@ -12,7 +12,7 @@ func TestDegradeLeaseStoreSyncOverRESP(t *testing.T) {
 	srv := startMockRESPServer(t, "lease-secret", 2)
 	defer srv.Close()
 
-	client := NewRESPClient(srv.Addr(), "lease-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "lease-secret", 500*time.Millisecond)
 	store := NewDegradeLeaseStore(client)
 
 	nowMs := int64(1700000000000)
@@ -64,7 +64,7 @@ func TestDegradeLeaseStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewDegradeLeaseStore(client)
 	if _, err := store.SyncLease(context.Background(), "pod-a", degrade.StateD1, 10_000, 1700000000000); err == nil {
 		t.Fatal("expected error when Redis is unreachable")

@@ -54,7 +54,7 @@ func TestDBSCStoreLifecycleOverRESP(t *testing.T) {
 	defer srv.Close()
 
 	now := int64(1700000000)
-	client := NewRESPClient(srv.Addr(), "dbsc-secret", 500*time.Millisecond)
+	client := NewClient(srv.Addr(), "dbsc-secret", 500*time.Millisecond)
 	store := NewDBSCStore(client)
 	store.nowFunc = func() time.Time { return time.Unix(now, 0) }
 	ctx := context.Background()
@@ -124,7 +124,7 @@ func TestDBSCStoreUnreachableError(t *testing.T) {
 	addr := srv.Addr()
 	srv.Close()
 
-	client := NewRESPClient(addr, "", 100*time.Millisecond)
+	client := NewClient(addr, "", 100*time.Millisecond)
 	store := NewDBSCStore(client)
 	ctx := context.Background()
 
