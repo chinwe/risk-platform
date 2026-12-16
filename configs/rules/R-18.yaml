@@ -1,0 +1,42 @@
+id: R-18
+name: VIDEO_BULK_CAMERA_SNOOPING
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-3.2]
+desc: VSaaS 批量摄像头偷窥与跨租户隐私遮罩关闭防御：10 分钟内访问不同摄像头 SN 达到阈值或跨租户关闭隐私遮罩时触发高强度挑战
+
+when:
+  event: video.live_view
+
+features:
+  - video_distinct_cam_uid_10m
+  - video_privacy_mask_off
+  - space_cross_tenant
+
+expr: "jgte(video_distinct_cam_uid_10m, 15) or (video_privacy_mask_off == true and space_cross_tenant == true)"
+
+priority: 93
+score: 80
+decision: CHALLENGE
+short_circuit: false
+category: VOLUME_RISK
+evidence_required: 2
+
+action:
+  - challenge: { type: mfa, method: webauthn, alternatives: [totp, sms], ttl: 300 }
+  - alert: { channel: security_oncall, level: P2, dedup: 5m }
+
+tests:
+  - name: 短窗访问不同摄像头 SN 达到 15 触发挑战
+    kind: hit
+    given: { video_distinct_cam_uid_10m: 20, video_privacy_mask_off: false, space_cross_tenant: false }
+    expect: CHALLENGE
+  - name: 同租户少量摄像头实时拉流放行
+    kind: miss
+    given: { video_distinct_cam_uid_10m: 5, video_privacy_mask_off: false, space_cross_tenant: false }
+    expect: PASS
+  - name: 跨租户关闭隐私遮罩边界触发挑战
+    kind: boundary
+    given: { video_distinct_cam_uid_10m: 1, video_privacy_mask_off: true, space_cross_tenant: true }
+    expect: CHALLENGE

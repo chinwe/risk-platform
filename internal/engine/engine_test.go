@@ -23,15 +23,15 @@ func TestCompileAllProductionRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRulesFromDir: %v", err)
 	}
-	if len(specs) != 19 {
-		t.Fatalf("expected 19 rules, got %d", len(specs))
+	if len(specs) != 22 {
+		t.Fatalf("expected 22 rules, got %d", len(specs))
 	}
 	rs, err := compiler.CompileAll("2026-12-13", specs)
 	if err != nil {
-		t.Fatalf("CompileAll failed on valid R-01..R-10: %v", err)
+		t.Fatalf("CompileAll failed on valid R-01..R-18: %v", err)
 	}
-	if len(rs.Rules) != 19 {
-		t.Fatalf("expected 19 compiled rules, got %d", len(rs.Rules))
+	if len(rs.Rules) != 22 {
+		t.Fatalf("expected 22 compiled rules, got %d", len(rs.Rules))
 	}
 	if rs.Rules[0].Spec.ID != "R-01" || rs.Rules[0].Spec.Priority != 100 {
 		t.Fatalf("expected highest priority R-01 (100), got %s (%d)", rs.Rules[0].Spec.ID, rs.Rules[0].Spec.Priority)
@@ -1006,3 +1006,133 @@ func TestDeviceCloneDetectionRuleR16(t *testing.T) {
 		})
 	}
 }
+
+func TestVSaaSVideoSpaceGuardRulesR17AndR18(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+	specs, err := LoadRulesFromDir(filepath.Join("..", "..", "configs", "rules"))
+	if err != nil {
+		t.Fatalf("LoadRulesFromDir: %v", err)
+	}
+	rs, err := compiler.CompileAll("2026-12-13", specs)
+	if err != nil {
+		t.Fatalf("CompileAll: %v", err)
+	}
+	eng := NewRuleEngine(rs, sandbox, nil)
+
+	cases := []struct {
+		name         string
+		tenantTier   string
+		features     map[string]any
+		wantEffect   model.Effect
+		wantCategory model.ReasonCategory
+		wantRuleID   string
+	}{
+		{
+			name:       "R-17_hit_cross_tenant_without_grant",
+			tenantTier: "",
+			features: map[string]any{
+				"space_cross_tenant":          true,
+				"space_installer_grant_valid": false,
+				"video_distinct_cam_uid_10m":  1,
+				"video_privacy_mask_off":      false,
+			},
+			wantEffect:   model.EffectReject,
+			wantCategory: model.ReasonCredentialRisk,
+			wantRuleID:   "R-17",
+		},
+		{
+			name:       "R-17_miss_cross_tenant_with_grant",
+			tenantTier: "",
+			features: map[string]any{
+				"space_cross_tenant":          true,
+				"space_installer_grant_valid": true,
+				"video_distinct_cam_uid_10m":  1,
+				"video_privacy_mask_off":      false,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-18_hit_c_end_bulk_snooping_20_cams",
+			tenantTier: "",
+			features: map[string]any{
+				"space_cross_tenant":          false,
+				"space_installer_grant_valid": true,
+				"video_distinct_cam_uid_10m":  20,
+				"video_privacy_mask_off":      false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonVolumeRisk,
+			wantRuleID:   "R-18",
+		},
+		{
+			name:       "R-18-PRO_miss_pro_installer_20_cams_pass",
+			tenantTier: "pro_installer",
+			features: map[string]any{
+				"space_cross_tenant":          true,
+				"space_installer_grant_valid": true,
+				"video_distinct_cam_uid_10m":  20,
+				"video_privacy_mask_off":      false,
+			},
+			wantEffect: model.EffectPass,
+		},
+		{
+			name:       "R-18-PRO_hit_pro_installer_45_cams_challenge",
+			tenantTier: "pro_installer",
+			features: map[string]any{
+				"space_cross_tenant":          true,
+				"space_installer_grant_valid": true,
+				"video_distinct_cam_uid_10m":  45,
+				"video_privacy_mask_off":      false,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonVolumeRisk,
+			wantRuleID:   "R-18-PRO",
+		},
+		{
+			name:       "R-18_hit_cross_tenant_privacy_mask_off",
+			tenantTier: "",
+			features: map[string]any{
+				"space_cross_tenant":          true,
+				"space_installer_grant_valid": true,
+				"video_distinct_cam_uid_10m":  1,
+				"video_privacy_mask_off":      true,
+			},
+			wantEffect:   model.EffectChallenge,
+			wantCategory: model.ReasonVolumeRisk,
+			wantRuleID:   "R-18",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := eng.Evaluate(EvalInput{
+				EventType:  "video.live_view",
+				SID:        "sid_video_" + tc.name,
+				TenantID:   "t_pro",
+				TenantTier: model.TenantTier(tc.tenantTier),
+				SubjectID:  "op_1",
+				Features:   tc.features,
+				NowMillis:  1700000000000,
+			})
+			if dec.Effect != tc.wantEffect {
+				t.Fatalf("expected effect %s, got %s (hits=%+v)", tc.wantEffect, dec.Effect, dec.Hits)
+			}
+			if tc.wantRuleID != "" {
+				if dec.ReasonCategory != tc.wantCategory {
+					t.Fatalf("expected category %s, got %s", tc.wantCategory, dec.ReasonCategory)
+				}
+				if len(dec.Hits) == 0 || dec.Hits[0].RuleID != tc.wantRuleID {
+					t.Fatalf("expected hit %s, got %+v", tc.wantRuleID, dec.Hits)
+				}
+			}
+		})
+	}
+}
+

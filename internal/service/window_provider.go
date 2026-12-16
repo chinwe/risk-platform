@@ -10,6 +10,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/devicefp"
 	"github.com/chinwe/risk-platform/internal/feature"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
+	"github.com/chinwe/risk-platform/internal/spaceguard"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -23,6 +24,7 @@ type WindowFeatureProvider struct {
 	agentGov   *agentgov.Governor
 	regFunnel  *regfunnel.Manager
 	deviceFP   *devicefp.Manager
+	spaceGuard *spaceguard.Manager
 	nowFunc    func() time.Time
 }
 
@@ -71,6 +73,13 @@ func (p *WindowFeatureProvider) SetDeviceFP(mgr *devicefp.Manager) {
 	p.deviceFP = mgr
 }
 
+func (p *WindowFeatureProvider) SetSpaceGuard(mgr *spaceguard.Manager) {
+	if p == nil {
+		return
+	}
+	p.spaceGuard = mgr
+}
+
 func PayloadString(payload map[string]any, key string) string {
 	if payload == nil {
 		return ""
@@ -79,6 +88,16 @@ func PayloadString(payload map[string]any, key string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+func PayloadBool(payload map[string]any, key string) bool {
+	if payload == nil {
+		return false
+	}
+	if v, ok := payload[key].(bool); ok {
+		return v
+	}
+	return false
 }
 
 func payloadInt64(payload map[string]any, key string) int64 {
@@ -160,7 +179,11 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 				out[spec.FeatureKey] = count
 			}
 			if hllSpec, ok := feature.LookupHLLSpec(eventType); ok {
-				if group := feature.ResolveHLLGroup(hllSpec, req.Payload); group != "" {
+				group := feature.ResolveHLLGroup(hllSpec, req.Payload)
+				if group == "" && eventType == "video.live_view" {
+					group = strings.TrimSpace(req.SubjectID)
+				}
+				if group != "" {
 					hllKeys := feature.HLLBucketKeys(req.TenantID, group, hllSpec.FeatureKey, hllSpec, nowSec)
 					out[hllSpec.FeatureKey] = p.store.CountHLL(hllKeys)
 				}
@@ -225,9 +248,44 @@ func (p *WindowFeatureProvider) Fetch(ctx context.Context, req DecideRequest) (m
 				}
 			}
 		}
+		if eventType == "video.live_view" && p.spaceGuard != nil {
+			_ = ApplySpaceGuard(ctx, p.spaceGuard, req, out)
+		}
 	}
 	for k, v := range req.Features {
 		out[k] = v
 	}
 	return out, nil
+}
+
+func ApplySpaceGuard(ctx context.Context, mgr *spaceguard.Manager, req DecideRequest, out map[string]any) error {
+	if mgr == nil {
+		return nil
+	}
+	privacyMaskOff := PayloadBool(req.Payload, "privacyMaskOff")
+	if privacyMaskOff {
+		out["video_privacy_mask_off"] = true
+	}
+	reqScope := PayloadString(req.Payload, "requiredScope")
+	if reqScope == "" {
+		if privacyMaskOff {
+			reqScope = "privacy_control"
+		} else {
+			reqScope = "live_view"
+		}
+	}
+	assess, err := mgr.Assess(ctx, spaceguard.AccessCheck{
+		SubjectID:       req.SubjectID,
+		SubjectTenantID: req.TenantID,
+		TargetTenantID:  PayloadString(req.Payload, "targetTenantId"),
+		SpaceID:         PayloadString(req.Payload, "spaceId"),
+		CameraSN:        PayloadString(req.Payload, "cameraSn"),
+		RequiredScope:   reqScope,
+	})
+	if err != nil {
+		return err
+	}
+	out["space_cross_tenant"] = assess.CrossTenant
+	out["space_installer_grant_valid"] = assess.GrantValid
+	return nil
 }

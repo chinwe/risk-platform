@@ -1,0 +1,42 @@
+id: R-17
+name: SPACE_CROSS_TENANT_ACCESS_VIOLATION
+version: 1
+status: active
+owner: risk-team
+threats: [AT2-3.1]
+desc: VSaaS 视频面跨租户 Space 隔离守卫：跨租户实时拉流或隐私遮罩控制缺少有效客户临时 PRO 安装商授权时立即阻断
+
+when:
+  event: video.live_view
+
+features:
+  - space_cross_tenant
+  - space_installer_grant_valid
+
+expr: "space_cross_tenant == true and not space_installer_grant_valid"
+
+priority: 99
+score: 95
+decision: REJECT
+short_circuit: true
+category: CREDENTIAL_RISK
+evidence_required: 2
+
+action:
+  - suspend_action: { scope: session, duration: 30m }
+  - revoke_ticket: { scope: all }
+  - alert: { channel: security_oncall, level: P1, dedup: 5m }
+
+tests:
+  - name: 跨租户访问无有效临时授权触发阻断
+    kind: hit
+    given: { space_cross_tenant: true, space_installer_grant_valid: false }
+    expect: REJECT
+  - name: 跨租户访问持有有效临时授权放行
+    kind: miss
+    given: { space_cross_tenant: true, space_installer_grant_valid: true }
+    expect: PASS
+  - name: 同租户正常访问边界放行
+    kind: boundary
+    given: { space_cross_tenant: false, space_installer_grant_valid: false }
+    expect: PASS

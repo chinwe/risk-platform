@@ -19,6 +19,7 @@ import (
 	"github.com/chinwe/risk-platform/internal/metrics"
 	"github.com/chinwe/risk-platform/internal/regfunnel"
 	"github.com/chinwe/risk-platform/internal/service"
+	"github.com/chinwe/risk-platform/internal/spaceguard"
 	"github.com/chinwe/risk-platform/internal/ssf"
 )
 
@@ -31,6 +32,7 @@ type HTTPServer struct {
 	agentGov       *agentgov.Governor
 	regFunnel      *regfunnel.Manager
 	deviceFP       *devicefp.Manager
+	spaceGuard     *spaceguard.Manager
 	evalLatency    *metrics.Histogram
 	ready          atomic.Bool
 	metricsMu      sync.RWMutex
@@ -75,6 +77,10 @@ func (s *HTTPServer) SetDeviceFP(mgr *devicefp.Manager) {
 	s.deviceFP = mgr
 }
 
+func (s *HTTPServer) SetSpaceGuard(mgr *spaceguard.Manager) {
+	s.spaceGuard = mgr
+}
+
 func (s *HTTPServer) AddMetricsSource(fn func() string) {
 	if fn == nil {
 		return
@@ -103,6 +109,9 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/auth/reg/stage/consume", s.handleRegStageConsume)
 	mux.HandleFunc("POST /v1/device/fingerprint/resolve", s.handleDeviceFPResolve)
 	mux.HandleFunc("GET /v1/device/fingerprint/{id}", s.handleDeviceFPGet)
+	mux.HandleFunc("POST /v1/space/grants", s.handleSpaceGrantCreate)
+	mux.HandleFunc("POST /v1/space/grants/revoke", s.handleSpaceGrantRevoke)
+	mux.HandleFunc("GET /v1/space/grants/{id}", s.handleSpaceGrantGet)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -610,6 +619,102 @@ func (s *HTTPServer) handleDeviceFPGet(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(prof)
 }
 
+func (s *HTTPServer) handleSpaceGrantCreate(w http.ResponseWriter, r *http.Request) {
+	if s.spaceGuard == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		CustomerTenantID string   `json:"customerTenantId"`
+		SpaceID          string   `json:"spaceId"`
+		GranteeSubjectID string   `json:"granteeSubjectId"`
+		GranteeTenantID  string   `json:"granteeTenantId"`
+		Scopes           []string `json:"scopes"`
+		AllowedCameraSNs []string `json:"allowedCameraSns"`
+		TTLSec           int64    `json:"ttlSec"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	var ttl time.Duration
+	if req.TTLSec > 0 {
+		ttl = time.Duration(req.TTLSec) * time.Second
+	}
+	grant, err := s.spaceGuard.CreateGrant(r.Context(), spaceguard.InstallerGrant{
+		CustomerTenantID: req.CustomerTenantID,
+		SpaceID:          req.SpaceID,
+		GranteeSubjectID: req.GranteeSubjectID,
+		GranteeTenantID:  req.GranteeTenantID,
+		Scopes:           req.Scopes,
+		AllowedCameraSNs: req.AllowedCameraSNs,
+	}, ttl)
+	if err != nil {
+		if errors.Is(err, spaceguard.ErrInvalidRequest) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "spaceguard_unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(grant)
+}
+
+func (s *HTTPServer) handleSpaceGrantRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.spaceGuard == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	var req struct {
+		CustomerTenantID string `json:"customerTenantId"`
+		GrantID          string `json:"grantId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	grant, err := s.spaceGuard.RevokeGrant(r.Context(), req.CustomerTenantID, req.GrantID)
+	if err != nil {
+		switch {
+		case errors.Is(err, spaceguard.ErrInvalidRequest):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		case errors.Is(err, spaceguard.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found")
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, "spaceguard_unavailable")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(grant)
+}
+
+func (s *HTTPServer) handleSpaceGrantGet(w http.ResponseWriter, r *http.Request) {
+	if s.spaceGuard == nil {
+		writeJSONError(w, http.StatusNotImplemented, "not_configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	customerTenantID := strings.TrimSpace(r.URL.Query().Get("customerTenantId"))
+	if id == "" || customerTenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	grant, ok, err := s.spaceGuard.GetGrant(r.Context(), customerTenantID, id)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "spaceguard_unavailable")
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(grant)
+}
+
 func (s *HTTPServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -648,6 +753,9 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.deviceFP != nil {
 		_, _ = w.Write([]byte(s.deviceFP.PrometheusMetrics()))
+	}
+	if s.spaceGuard != nil {
+		_, _ = w.Write([]byte(s.spaceGuard.PrometheusMetrics()))
 	}
 	s.metricsMu.RLock()
 	sources := make([]func() string, len(s.metricsSources))
