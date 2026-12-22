@@ -1506,6 +1506,10 @@ func (s *statefulRESPServer) serveConn(c net.Conn) {
 			_, _ = w.WriteString("-ERR This instance has cluster support disabled\r\n")
 		case "SELECT":
 			_, _ = w.WriteString("+OK\r\n")
+		case "QUIT":
+			_, _ = w.WriteString("+OK\r\n")
+			_ = w.Flush()
+			return
 		case "PING":
 			_, _ = w.WriteString("+PONG\r\n")
 		case "GET":
@@ -3687,4 +3691,165 @@ func TestE2E_ReadyzRedisCheck(t *testing.T) {
 		t.Fatalf("expected /readyz=503 when Redis is unreachable")
 	}
 }
+
+func TestE2E_DistributedDecisionIdempotencyAndCrossPodReplay(t *testing.T) {
+	redisSrv := startStatefulRESPServer(t)
+	auditPathB := filepath.Join(t.TempDir(), "pod_b_audit.jsonl")
+
+	replicaA := startRiskService(t,
+		"-replica-id=pod-a",
+		"-redis-addr="+redisSrv.Addr(),
+		"-decision-idemp-max-entries=3",
+		"-decision-idemp-ttl=5m",
+		"-decision-store-ttl=1h",
+	)
+	replicaB := startRiskService(t,
+		"-replica-id=pod-b",
+		"-redis-addr="+redisSrv.Addr(),
+		"-audit-jsonl="+auditPathB,
+		"-decision-idemp-max-entries=3",
+		"-decision-idemp-ttl=5m",
+		"-decision-store-ttl=1h",
+	)
+
+	// Evaluate on Pod A with an idempotency key that triggers R-01 REJECT.
+	statusA, rawA, viewA := postEvaluate(t, replicaA.base, map[string]any{
+		"requestId":      "req-xpod-1",
+		"idempotencyKey": "idem-xpod-1",
+		"subjectType":    "user",
+		"subjectId":      "u_xpod_1",
+		"tenantId":       "t_A",
+		"action":         "auth.login",
+		"eventType":      "auth.login",
+		"sid":            "sid-xpod-1",
+		"payload":        map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 30,
+			"did_account_cnt_7d":       5,
+			"asn_type":                 "idc",
+		},
+	})
+	if statusA != http.StatusOK || viewA.Effect != "REJECT" {
+		t.Fatalf("Pod A evaluate expected 200 REJECT, got %d %+v (%s)", statusA, viewA, string(rawA))
+	}
+	if !strings.Contains(viewA.DecisionID, "_pod-a_") {
+		t.Fatalf("expected replica-scoped decisionId containing _pod-a_, got %q", viewA.DecisionID)
+	}
+	for _, forbidden := range []string{"score", "hits", "R-01", "featureSnapshot", "cohort", "shadow", "tenantTier"} {
+		if strings.Contains(string(rawA), forbidden) {
+			t.Fatalf("Pod A DecisionView leaked %q: %s", forbidden, string(rawA))
+		}
+	}
+
+	// Retry same idempotencyKey on Pod B with benign features -> must return Pod A's exact DecisionView via Redis.
+	statusB, rawB, viewB := postEvaluate(t, replicaB.base, map[string]any{
+		"requestId":      "req-xpod-1-retry",
+		"idempotencyKey": "idem-xpod-1",
+		"subjectType":    "user",
+		"subjectId":      "u_xpod_1",
+		"tenantId":       "t_A",
+		"action":         "auth.login",
+		"eventType":      "auth.login",
+		"sid":            "sid-xpod-1",
+		"payload":        map[string]any{"result": "fail"},
+		"features": map[string]any{
+			"login_fail_accounts_ip24": 0,
+			"did_account_cnt_7d":       1,
+			"asn_type":                 "broadband",
+		},
+	})
+	if statusB != http.StatusOK {
+		t.Fatalf("Pod B idempotent retry expected 200, got %d: %s", statusB, string(rawB))
+	}
+	if viewB.DecisionID != viewA.DecisionID || viewB.Effect != "REJECT" || viewB.ReasonCategory != viewA.ReasonCategory {
+		t.Fatalf("cross-pod idempotency mismatch: A=%+v B=%+v", viewA, viewB)
+	}
+
+	// Second retry on Pod B hits Pod B's backfilled local cache.
+	statusB2, _, viewB2 := postEvaluate(t, replicaB.base, map[string]any{
+		"requestId":      "req-xpod-1-retry-2",
+		"idempotencyKey": "idem-xpod-1",
+		"subjectType":    "user",
+		"subjectId":      "u_xpod_1",
+		"tenantId":       "t_A",
+		"action":         "auth.login",
+		"eventType":      "auth.login",
+		"sid":            "sid-xpod-1",
+		"payload":        map[string]any{"result": "fail"},
+		"features":       map[string]any{"login_fail_accounts_ip24": 0},
+	})
+	if statusB2 != http.StatusOK || viewB2.DecisionID != viewA.DecisionID {
+		t.Fatalf("Pod B local cache retry mismatch: status=%d view=%+v", statusB2, viewB2)
+	}
+
+	// Cross-pod /v1/risk/replay on Pod B using Pod A's decisionId must succeed and be consistent.
+	replayReqBody := fmt.Sprintf(`{"decisionId":%q}`, viewA.DecisionID)
+	replayResp, err := http.Post(replicaB.base+"/v1/risk/replay", "application/json", strings.NewReader(replayReqBody))
+	if err != nil {
+		t.Fatalf("POST /v1/risk/replay on Pod B: %v", err)
+	}
+	replayRaw, _ := io.ReadAll(replayResp.Body)
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-pod replay on Pod B expected 200, got %d: %s", replayResp.StatusCode, string(replayRaw))
+	}
+	var replayOut struct {
+		Consistent bool     `json:"consistent"`
+		Diffs      []string `json:"diffs"`
+	}
+	if err := json.Unmarshal(replayRaw, &replayOut); err != nil || !replayOut.Consistent {
+		t.Fatalf("expected consistent cross-pod replay on Pod B, got %s (err=%v)", string(replayRaw), err)
+	}
+
+	// Bounded local idempotency eviction on Pod A (limit=3): send 5 additional unique keys.
+	for i := 1; i <= 5; i++ {
+		st, raw, _ := postEvaluate(t, replicaA.base, map[string]any{
+			"requestId":      fmt.Sprintf("req-bound-%d", i),
+			"idempotencyKey": fmt.Sprintf("idem-bound-%d", i),
+			"subjectType":    "user",
+			"subjectId":      fmt.Sprintf("u_bound_%d", i),
+			"tenantId":       "t_A",
+			"action":         "auth.login",
+			"eventType":      "auth.login",
+			"sid":            fmt.Sprintf("sid-bound-%d", i),
+			"payload":        map[string]any{},
+			"features":       map[string]any{},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("Pod A bounded eval %d failed: %d %s", i, st, string(raw))
+		}
+	}
+
+	metricsA := getMetrics(t, replicaA.base)
+	for _, want := range []string{
+		`risk_decision_store_total{source="redis",outcome="saved"} 6`,
+		`risk_decide_idemp_total{outcome="evicted"} 3`,
+	} {
+		if !strings.Contains(metricsA, want) {
+			t.Fatalf("Pod A metrics missing %q:\n%s", want, metricsA)
+		}
+	}
+
+	metricsB := getMetrics(t, replicaB.base)
+	for _, want := range []string{
+		`risk_decide_idemp_total{outcome="remote_hit"} 1`,
+		`risk_decide_idemp_total{outcome="local_hit"} 1`,
+		`risk_decision_store_total{source="redis",outcome="hit"} 1`,
+	} {
+		if !strings.Contains(metricsB, want) {
+			t.Fatalf("Pod B metrics missing %q:\n%s", want, metricsB)
+		}
+	}
+
+	// Shut down Pod B cleanly and verify its JSONL audit file remained empty (cross-pod replay never duplicates audit records).
+	replicaB.terminateAndWait(t)
+	rawAuditB, err := os.ReadFile(auditPathB)
+	if err != nil {
+		t.Fatalf("read Pod B audit jsonl: %v", err)
+	}
+	if strings.TrimSpace(string(rawAuditB)) != "" {
+		t.Fatalf("Pod B JSONL audit file should not receive duplicate entries from cross-pod replay/idemp hits, got:\n%s", string(rawAuditB))
+	}
+}
+
 

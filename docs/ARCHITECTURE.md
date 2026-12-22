@@ -392,6 +392,9 @@ sequenceDiagram
 | `-degrade-sync-interval` | `DEGRADE_SYNC_INTERVAL` | `2s` | Redis 分布式降级租约后台同步周期（必须 `> 0`） |
 | `-degrade-lease-ttl` | `DEGRADE_LEASE_TTL` | `10s` | Redis 分布式降级租约存活时间（必须 `> 0`） |
 | `-ingest-max-inflight` | `INGEST_MAX_INFLIGHT` | `64` | 事件摄入最大并发在途写入数（必须 `> 0`，满载返回 `429`） |
+| `-decision-idemp-max-entries` | `DECISION_IDEMP_MAX_ENTRIES` | `10000` | 本地决策幂等缓存最大条目数（必须 `> 0`，超限先清过期再淘汰最旧） |
+| `-decision-idemp-ttl` | `DECISION_IDEMP_TTL` | `10m` | 决策幂等缓存 TTL（必须 `> 0`，同步用于本机与 Redis `SET NX EX`） |
+| `-decision-store-ttl` | `DECISION_STORE_TTL` | `24h` | Redis 跨副本回放决策快照 TTL（必须 `> 0`） |
 | `-audit-jsonl` | `AUDIT_JSONL` | `""` | 异步 JSONL 决策审计落盘路径 |
 | `-shutdown-drain-delay` | `SHUTDOWN_DRAIN_DELAY` | `0s` | `SIGTERM` 将 `/readyz` 置为 `503` 后等待 K8s Endpoints 摘除的排空延迟 |
 
@@ -437,6 +440,8 @@ sequenceDiagram
 | `risk_ssf_eventbus_total` | Counter | `outcome` (`published`/`dropped`/`error`) | `internal/ssf/sink.go` |
 | `risk_feature_fetch_total` | Counter | `source` (`redis`), `outcome` (`hit`/`cache_hit`/`error`) | `internal/adapter/redis/provider.go` |
 | `risk_audit_write_total` | Counter | `outcome` (`written`/`dropped`/`error`) | `internal/adapter/audit/jsonl_store.go` |
+| `risk_decide_idemp_total` | Counter | `outcome` (`local_hit`/`remote_hit`/`remote_error`/`evicted`) | `internal/service/decide.go` |
+| `risk_decision_store_total` | Counter | `source` (`redis`), `outcome` (`saved`/`save_error`/`hit`/`miss`/`get_error`) | `internal/adapter/redis/decision_store.go` |
 | `risk_evaluate_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/server/http.go` (`internal/metrics/histogram.go`) |
 | `risk_feature_fetch_duration_seconds` | Histogram | `le` (12 档 0.1ms~1.0s + `+Inf`) | `internal/adapter/redis/provider.go` (`internal/metrics/histogram.go`) |
 | `risk_event_ingest_total` | Counter | `outcome` (`accepted`/`duplicate`/`invalid`/`saturated`/`error`) | `internal/feature/ingest.go` |
@@ -476,6 +481,7 @@ sequenceDiagram
 | `TestE2E_DeviceFingerprintFuzzyMergeAndCloneDetection` | `POST /v1/device/fingerprint/resolve` 基线建档、单盘更换模糊合并（`merged=true`、`auth.login` `PASS`）、单调计数器回滚（`counter_rollback`）与短窗多硬件锚点分叉（`hardware_fork`）触发 `R-16` (`REJECT`, `DEVICE_RISK`) 及 `risk_devicefp_ops_total` 指标断言 |
 | `TestE2E_VSaaSVideoSpaceGuardAndBulkSnoopingClosedLoop` | `video.live_view` 跨租户无授权触发 `R-17` (`REJECT`)、`POST /v1/space/grants` 签发临时 PRO 安装商授权后翻转 `PASS`、`privacyMaskOff` 缺 `privacy_control` 权限触发 `R-17` (`REJECT`)、`POST /v1/events/ingest` 20 台不同摄像头 HLL 触发 `R-18` (`CHALLENGE`) 而 `pro_installer` 走 `R-18-PRO` (`PASS`)、`POST /v1/space/grants/revoke` 即时吊销回落 `REJECT` 及 `risk_spaceguard_ops_total` 指标断言 |
 | `TestE2EGracefulShutdownEndpointsDrainDelay` | `-shutdown-drain-delay=600ms` 下发送 `SIGTERM`，验证 `/readyz` 立即返回 `503`、`/healthz` 在排空窗口内保持 `200`，并在延迟结束后进程以 `0` 状态码优雅退出 |
+| `TestE2E_DistributedDecisionIdempotencyAndCrossPodReplay` | 双副本 `risk-service` 共享有状态 RESP2 服务器：Pod A 评估 `R-01` (`REJECT`) -> Pod B 相同 `idempotencyKey`（携带无害特征）跨 Pod 命中 Redis 返回相同 `decisionId`（`remote_hit` -> `local_hit`）、Pod B 对 Pod A 的 `decisionId` 执行 `POST /v1/risk/replay` 返回 `consistent: true` 且不向 Pod B `-audit-jsonl` 重复写盘，Pod A 超出 `-decision-idemp-max-entries` 触发有界淘汰 |
 
 
 ### W3C DBSC 会话绑定与 PoP 闭环（`internal/dbsc`, `internal/adapter/redis/dbsc_store.go`）
@@ -522,4 +528,7 @@ sequenceDiagram
   - **跨副本 `SET NX EX` 幂等与防重放（`internal/adapter/redis/idemp_store.go`, `internal/feature/ingest.go`, `internal/ssf/ssf.go`）**：`IdempStore` 通过单键 `SET <key> 1 EX <ttlSec> NX` 实现 `feature.IdempotencyStore`（`risk:ingest:idemp:{<tenant>}:<eventId>`）与 `ssf.ReplayStore`（`risk:ssf:jti:<jti>`），在多副本间对事件采集与 SSF SET `jti` 去重防重放，并在 Redis 瞬态故障时自动 fail-open 回退至本地内存映射。
   - **实时 SSF 与 DBSC 吊销绕过 2s L1 缓存（`internal/adapter/redis/provider.go`）**：将 `SSFSignals`（`applySSF`）与 `DBSCStore`（`applyDBSC`）从 2s L1 窗口计数器缓存中剥离，在 L1 命中与未命中路径上均实时查询并叠加至克隆特征映射，消除跨 Pod 吊销最多 2s 的生效延迟。
   - **可选 `/readyz` Redis 连通性检查（`internal/server/http.go`, `cmd/risk-service/main.go`）**：新增 `-readyz-check-redis` / `READYZ_CHECK_REDIS`（默认 `false` 保持既有 fail-open 语义），开启后 `/readyz` 在确认未处于优雅停机排空状态的前提下，以 `500ms` 超时执行 `redisClient.Ping`，失败时返回 `503` 摘除流量。
+- **有界本地幂等、跨 Pod 决策幂等与跨 Pod Replay（`internal/service/decide.go`, `internal/adapter/redis/decision_store.go`）**：
+  - **有界内存与租户隔离**：`RiskDecideService` 本地幂等表与默认 `MemoryDecisionStore` 均实施有界容量上限（`-decision-idemp-max-entries` 默认 `10000`、`MemoryDecisionStore` 默认 `10000` FIFO），超限时先清过期条目再淘汰最旧项，杜绝长跑内存增长；幂等键按 `(tenantId, idempotencyKey)` 隔离并支持副本标识防碰撞的 `DecisionID`（`dec_<ms>_<replicaTag>_<seq>`）。
+  - **跨 Pod `SET NX EX` 决策幂等与 `TieredDecisionStore` 回放**：启用 `-redis-addr` 时自动装配单键 Cluster 安全的 `redis.DecisionStore`——通过 `risk:decide:idemp:{<tenant>}:<key>`（`SET ... EX ... NX` + `GET` 并发赢家收敛，严格仅存 `DecisionView` 白名单 JSON）实现多副本共享决策幂等并回填本地缓存；通过 `TieredDecisionStore` 组合本地存储（内存或 JSONL 审计）与 Redis `risk:decision:{<decisionID>}`（TTL `-decision-store-ttl` 默认 `24h`），写入时 fail-open 同步写远端、回放查询时本地未命中回源 Redis 且不回写本地（避免重复追加 JSONL 审计），暴露 `risk_decide_idemp_total` 与 `risk_decision_store_total` 指标。
 - **弹性伸缩与指标抓取**：HPA 配置 `3..12` 副本（目标 CPU 利用率 `65%`），Pod Annotation 自动对接 Prometheus 抓取 `:8080/metrics`。
