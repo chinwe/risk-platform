@@ -174,6 +174,9 @@ func main() {
 	policySyncInterval := flag.Duration("policy-sync-interval", 2*time.Second, "Background interval for Redis policy routing sync (falls back to POLICY_SYNC_INTERVAL)")
 	readyzCheckRedis := flag.Bool("readyz-check-redis", false, "Check Redis connectivity in /readyz (falls back to READYZ_CHECK_REDIS)")
 	ingestMaxInFlight := flag.Int("ingest-max-inflight", 64, "Max concurrent in-flight event ingest writes (falls back to INGEST_MAX_INFLIGHT)")
+	decisionIdempMaxEntries := flag.Int("decision-idemp-max-entries", service.DefaultMaxIdempEntries, "Max local cached decision idempotency entries before eviction (falls back to DECISION_IDEMP_MAX_ENTRIES)")
+	decisionIdempTTL := flag.Duration("decision-idemp-ttl", time.Duration(service.IdempotencyTTLMs)*time.Millisecond, "TTL for decision idempotency cache entries (falls back to DECISION_IDEMP_TTL)")
+	decisionStoreTTL := flag.Duration("decision-store-ttl", redisadapter.DefaultDecisionStoreTTL, "TTL for Redis-backed decision snapshots used by cross-pod /v1/risk/replay (falls back to DECISION_STORE_TTL)")
 	auditJSONL := flag.String("audit-jsonl", "", "JSONL file path for async decision audit persistence (falls back to AUDIT_JSONL)")
 	shutdownDrainDelay := flag.Duration("shutdown-drain-delay", 0, "Delay after marking /readyz unready before HTTP shutdown (falls back to SHUTDOWN_DRAIN_DELAY)")
 	flag.Parse()
@@ -471,6 +474,54 @@ func main() {
 		os.Exit(1)
 	}
 
+	resolvedIdempMaxEntries := *decisionIdempMaxEntries
+	if !explicitFlags["decision-idemp-max-entries"] {
+		if envVal := resolveFlagOrEnv("", "DECISION_IDEMP_MAX_ENTRIES"); envVal != "" {
+			parsed, err := strconv.Atoi(envVal)
+			if err != nil {
+				logger.Error("invalid DECISION_IDEMP_MAX_ENTRIES", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedIdempMaxEntries = parsed
+		}
+	}
+	if resolvedIdempMaxEntries <= 0 {
+		logger.Error("decision-idemp-max-entries must be positive", "value", resolvedIdempMaxEntries)
+		os.Exit(1)
+	}
+
+	resolvedIdempTTL := *decisionIdempTTL
+	if !explicitFlags["decision-idemp-ttl"] {
+		if envVal := resolveFlagOrEnv("", "DECISION_IDEMP_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DECISION_IDEMP_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedIdempTTL = parsed
+		}
+	}
+	if resolvedIdempTTL <= 0 {
+		logger.Error("decision-idemp-ttl must be positive", "value", resolvedIdempTTL)
+		os.Exit(1)
+	}
+
+	resolvedDecisionStoreTTL := *decisionStoreTTL
+	if !explicitFlags["decision-store-ttl"] {
+		if envVal := resolveFlagOrEnv("", "DECISION_STORE_TTL"); envVal != "" {
+			parsed, err := time.ParseDuration(envVal)
+			if err != nil {
+				logger.Error("invalid DECISION_STORE_TTL", "value", envVal, "err", err)
+				os.Exit(1)
+			}
+			resolvedDecisionStoreTTL = parsed
+		}
+	}
+	if resolvedDecisionStoreTTL <= 0 {
+		logger.Error("decision-store-ttl must be positive", "value", resolvedDecisionStoreTTL)
+		os.Exit(1)
+	}
+
 	candDir := resolveFlagOrEnv(*candidateRulesDir, "CANDIDATE_RULES_DIR")
 	candVer := *candidateVersion
 	if !explicitFlags["candidate-version"] {
@@ -680,7 +731,7 @@ func main() {
 		LeaseTTL:  resolvedLeaseTTL,
 	})
 
-	var store service.DecisionStore = service.NewMemoryDecisionStore()
+	var localStore service.DecisionStore = service.NewMemoryDecisionStore()
 	var auditStore *audit.JSONLDecisionStore
 	if aPath := resolveFlagOrEnv(*auditJSONL, "AUDIT_JSONL"); aPath != "" {
 		auditStore, err = audit.NewJSONLDecisionStore(audit.Config{Path: aPath})
@@ -688,11 +739,28 @@ func main() {
 			logger.Error("init audit jsonl store failed", "path", aPath, "err", err)
 			os.Exit(1)
 		}
-		store = auditStore
+		localStore = auditStore
 		logger.Info("audit jsonl store enabled", "path", aPath)
 	}
 
+	var store service.DecisionStore = localStore
+	var redisDecisionStore *redisadapter.DecisionStore
+	if redisClient != nil {
+		redisDecisionStore = redisadapter.NewDecisionStore(redisClient, resolvedDecisionStoreTTL)
+		store = service.NewTieredDecisionStore(localStore, redisDecisionStore)
+		logger.Info("distributed decision store and idempotency enabled",
+			"decision_store_ttl", resolvedDecisionStoreTTL.String(),
+			"idemp_ttl", resolvedIdempTTL.String(),
+			"idemp_max_entries", resolvedIdempMaxEntries,
+		)
+	}
+
 	svc := service.NewRiskDecideService(eng, fp, sm, store)
+	svc.SetReplicaID(resolvedReplicaID)
+	svc.SetIdempotencyLimits(resolvedIdempMaxEntries, resolvedIdempTTL)
+	if redisDecisionStore != nil {
+		svc.SetIdempotencyStore(redisDecisionStore)
+	}
 	svc.SetDegradeSource(coord)
 	if err := svc.Router().Swap(&engine.PolicySnapshot{
 		Primary:           ruleSet,
@@ -729,6 +797,9 @@ func main() {
 	srv.AddMetricsSource(coord.PrometheusMetrics)
 	if redisFP != nil {
 		srv.AddMetricsSource(redisFP.PrometheusMetrics)
+	}
+	if redisDecisionStore != nil {
+		srv.AddMetricsSource(redisDecisionStore.PrometheusMetrics)
 	}
 	if auditStore != nil {
 		srv.AddMetricsSource(auditStore.PrometheusMetrics)

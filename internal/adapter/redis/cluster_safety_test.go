@@ -118,4 +118,15 @@ func TestRedisClusterMultiKeyHashTagsMatch(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("DecisionKeys", func(t *testing.T) {
+		k1 := DecisionRecordKey("dec_1000_pod-a_1")
+		if tag := extractHashTag(k1); tag != "dec_1000_pod-a_1" {
+			t.Fatalf("expected hash tag on DecisionRecordKey %q, got %q", k1, tag)
+		}
+		k2 := DecisionIdempKey("t_A", "idem-1")
+		if tag := extractHashTag(k2); tag != "t_A" {
+			t.Fatalf("expected tenant hash tag on DecisionIdempKey %q, got %q", k2, tag)
+		}
+	})
 }

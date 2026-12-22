@@ -14,8 +14,14 @@ import (
 )
 
 const (
-	EngineVersion    = "risk-service-go/1.0.0"
-	IdempotencyTTLMs = 10 * 60 * 1000
+	EngineVersion             = "risk-service-go/1.0.0"
+	IdempotencyTTLMs          = 10 * 60 * 1000
+	DefaultMaxIdempEntries    = 10000
+	DefaultMaxMemoryDecisions = 10000
+
+	defaultDecisionIdempTimeout = 25 * time.Millisecond
+	defaultRemoteSaveTimeout    = 25 * time.Millisecond
+	defaultRemoteGetTimeout     = 200 * time.Millisecond
 )
 
 type DecideRequest struct {
@@ -61,18 +67,44 @@ type DecisionStore interface {
 	Get(ctx context.Context, decisionID string) (model.Decision, bool)
 }
 
+type DecisionIdempotencyStore interface {
+	GetDecision(ctx context.Context, tenantID, key string) (model.DecisionView, bool, error)
+	PutDecisionIfAbsent(ctx context.Context, tenantID, key string, view model.DecisionView, ttl time.Duration) (model.DecisionView, bool, error)
+}
+
 type MemoryDecisionStore struct {
-	mu      sync.RWMutex
-	records map[string]model.Decision
+	mu         sync.RWMutex
+	records    map[string]model.Decision
+	order      []string
+	maxRecords int
 }
 
 func NewMemoryDecisionStore() *MemoryDecisionStore {
-	return &MemoryDecisionStore{records: make(map[string]model.Decision)}
+	return NewBoundedMemoryDecisionStore(DefaultMaxMemoryDecisions)
+}
+
+func NewBoundedMemoryDecisionStore(maxRecords int) *MemoryDecisionStore {
+	if maxRecords <= 0 {
+		maxRecords = DefaultMaxMemoryDecisions
+	}
+	return &MemoryDecisionStore{
+		records:    make(map[string]model.Decision),
+		order:      make([]string, 0, min(maxRecords, 1024)),
+		maxRecords: maxRecords,
+	}
 }
 
 func (s *MemoryDecisionStore) Save(_ context.Context, d model.Decision) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.records[d.DecisionID]; !exists {
+		if s.maxRecords > 0 && len(s.order) >= s.maxRecords {
+			evictID := s.order[0]
+			s.order = s.order[1:]
+			delete(s.records, evictID)
+		}
+		s.order = append(s.order, d.DecisionID)
+	}
 	s.records[d.DecisionID] = d
 	return nil
 }
@@ -84,9 +116,60 @@ func (s *MemoryDecisionStore) Get(_ context.Context, decisionID string) (model.D
 	return d, ok
 }
 
+func (s *MemoryDecisionStore) Len() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.records)
+}
+
+// TieredDecisionStore combines a fast local store (memory or JSONL audit) with a shared
+// remote store (Redis) for cross-pod /v1/risk/replay lookups. Reads never write back to local
+// so JSONL audit logs are never duplicated on cross-pod replay.
+type TieredDecisionStore struct {
+	local       DecisionStore
+	remote      DecisionStore
+	saveTimeout time.Duration
+	getTimeout  time.Duration
+}
+
+func NewTieredDecisionStore(local, remote DecisionStore) *TieredDecisionStore {
+	if local == nil {
+		local = NewMemoryDecisionStore()
+	}
+	return &TieredDecisionStore{
+		local:       local,
+		remote:      remote,
+		saveTimeout: defaultRemoteSaveTimeout,
+		getTimeout:  defaultRemoteGetTimeout,
+	}
+}
+
+func (t *TieredDecisionStore) Save(ctx context.Context, d model.Decision) error {
+	localErr := t.local.Save(ctx, d)
+	if t.remote != nil {
+		saveCtx, cancel := context.WithTimeout(ctx, t.saveTimeout)
+		_ = t.remote.Save(saveCtx, d)
+		cancel()
+	}
+	return localErr
+}
+
+func (t *TieredDecisionStore) Get(ctx context.Context, decisionID string) (model.Decision, bool) {
+	if d, ok := t.local.Get(ctx, decisionID); ok {
+		return d, true
+	}
+	if t.remote == nil {
+		return model.Decision{}, false
+	}
+	getCtx, cancel := context.WithTimeout(ctx, t.getTimeout)
+	defer cancel()
+	return t.remote.Get(getCtx, decisionID)
+}
+
 type idempHold struct {
-	view model.DecisionView
-	atMs int64
+	view        model.DecisionView
+	expiresAtMs int64
+	seq         uint64
 }
 
 type RiskDecideService struct {
@@ -96,10 +179,21 @@ type RiskDecideService struct {
 	degrade       *degrade.StateMachine
 	degradeSource DegradeStateSource
 	store         DecisionStore
+	idempStore    DecisionIdempotencyStore
+	replicaTag    string
 	seq           atomic.Int64
 
-	idempMu sync.Mutex
-	idemp   map[string]idempHold
+	idempMu         sync.Mutex
+	idemp           map[string]idempHold
+	idempSeq        uint64
+	maxIdempEntries int
+	idempTTLMs      int64
+	idempTimeout    time.Duration
+
+	idempLocalHit    atomic.Int64
+	idempRemoteHit   atomic.Int64
+	idempRemoteError atomic.Int64
+	idempEvicted     atomic.Int64
 }
 
 func NewRiskDecideService(eng *engine.RuleEngine, fp FeatureProvider, sm *degrade.StateMachine, store DecisionStore) *RiskDecideService {
@@ -110,12 +204,15 @@ func NewRiskDecideService(eng *engine.RuleEngine, fp FeatureProvider, sm *degrad
 		store = NewMemoryDecisionStore()
 	}
 	return &RiskDecideService{
-		engine:   eng,
-		router:   engine.NewPolicyRouter(eng),
-		features: fp,
-		degrade:  sm,
-		store:    store,
-		idemp:    make(map[string]idempHold),
+		engine:          eng,
+		router:          engine.NewPolicyRouter(eng),
+		features:        fp,
+		degrade:         sm,
+		store:           store,
+		idemp:           make(map[string]idempHold),
+		maxIdempEntries: DefaultMaxIdempEntries,
+		idempTTLMs:      IdempotencyTTLMs,
+		idempTimeout:    defaultDecisionIdempTimeout,
 	}
 }
 
@@ -137,6 +234,64 @@ func (s *RiskDecideService) SetDegradeSource(src DegradeStateSource) {
 	s.degradeSource = src
 }
 
+func (s *RiskDecideService) SetIdempotencyStore(store DecisionIdempotencyStore) {
+	s.idempStore = store
+}
+
+func (s *RiskDecideService) SetIdempotencyLimits(maxEntries int, ttl time.Duration) {
+	s.idempMu.Lock()
+	defer s.idempMu.Unlock()
+	if maxEntries > 0 {
+		s.maxIdempEntries = maxEntries
+	}
+	if ttl > 0 {
+		s.idempTTLMs = ttl.Milliseconds()
+		if s.idempTTLMs < 1 {
+			s.idempTTLMs = 1
+		}
+	}
+}
+
+func (s *RiskDecideService) SetReplicaID(replicaID string) {
+	cleaned := sanitizeReplicaTag(replicaID)
+	s.replicaTag = cleaned
+}
+
+func sanitizeReplicaTag(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func (s *RiskDecideService) IdempotencyCacheLen() int {
+	s.idempMu.Lock()
+	defer s.idempMu.Unlock()
+	return len(s.idemp)
+}
+
+func (s *RiskDecideService) PrometheusMetrics() string {
+	var b strings.Builder
+	b.WriteString("# HELP risk_decide_idemp_total Total decision idempotency lookups and cache events by outcome\n")
+	b.WriteString("# TYPE risk_decide_idemp_total counter\n")
+	fmt.Fprintf(&b, "risk_decide_idemp_total{outcome=\"local_hit\"} %d\n", s.idempLocalHit.Load())
+	fmt.Fprintf(&b, "risk_decide_idemp_total{outcome=\"remote_hit\"} %d\n", s.idempRemoteHit.Load())
+	fmt.Fprintf(&b, "risk_decide_idemp_total{outcome=\"remote_error\"} %d\n", s.idempRemoteError.Load())
+	fmt.Fprintf(&b, "risk_decide_idemp_total{outcome=\"evicted\"} %d\n", s.idempEvicted.Load())
+	return b.String()
+}
+
 func (s *RiskDecideService) currentDegradeState() degrade.State {
 	if s.degradeSource != nil {
 		return s.degradeSource.State()
@@ -151,6 +306,22 @@ func (s *RiskDecideService) Store() DecisionStore {
 	return s.store
 }
 
+func normalizeIdempTenant(tenantID string) string {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return "default"
+	}
+	return t
+}
+
+func (s *RiskDecideService) nextDecisionID(nowMs int64) string {
+	seq := s.seq.Add(1)
+	if s.replicaTag != "" {
+		return fmt.Sprintf("dec_%d_%s_%d", nowMs, s.replicaTag, seq)
+	}
+	return fmt.Sprintf("dec_%d_%d", nowMs, seq)
+}
+
 func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, nowMs int64) model.DecisionView {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
@@ -163,16 +334,15 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		TenantTier: req.TenantTier,
 	}
 
-	if req.IdempotencyKey != "" {
-		s.idempMu.Lock()
-		if h, ok := s.idemp[req.IdempotencyKey]; ok && nowMs-h.atMs < IdempotencyTTLMs {
-			s.idempMu.Unlock()
-			return h.view
+	idempKey := strings.TrimSpace(req.IdempotencyKey)
+	idempTenant := normalizeIdempTenant(req.TenantID)
+	if idempKey != "" {
+		if view, ok := s.lookupIdempotent(ctx, idempTenant, idempKey, nowMs); ok {
+			return view
 		}
-		s.idempMu.Unlock()
 	}
 
-	decisionID := fmt.Sprintf("dec_%d_%d", nowMs, s.seq.Add(1))
+	decisionID := s.nextDecisionID(nowMs)
 	evalAt := time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
 
 	dState := s.currentDegradeState()
@@ -242,8 +412,7 @@ func (s *RiskDecideService) Evaluate(ctx context.Context, req DecideRequest, now
 		EvaluatedAt:     evalAt,
 	})
 
-	s.cacheIdempotent(req.IdempotencyKey, view, nowMs)
-	return view
+	return s.storeIdempotent(ctx, idempTenant, idempKey, view, nowMs)
 }
 
 func (s *RiskDecideService) buildDegradedDecision(
@@ -300,17 +469,119 @@ func (s *RiskDecideService) buildDegradedDecision(
 		EvaluatedAt:     evalAt,
 	})
 
-	s.cacheIdempotent(req.IdempotencyKey, view, nowMs)
+	return s.storeIdempotent(ctx, normalizeIdempTenant(req.TenantID), strings.TrimSpace(req.IdempotencyKey), view, nowMs)
+}
+
+func localIdempKey(tenantID, key string) string {
+	return tenantID + "\x00" + key
+}
+
+func (s *RiskDecideService) lookupIdempotent(ctx context.Context, tenantID, key string, nowMs int64) (model.DecisionView, bool) {
+	lKey := localIdempKey(tenantID, key)
+	if view, ok := s.lookupLocalIdempotent(lKey, nowMs); ok {
+		s.idempLocalHit.Add(1)
+		return view, true
+	}
+	if s.idempStore == nil {
+		return model.DecisionView{}, false
+	}
+	opCtx, cancel := context.WithTimeout(ctx, s.idempTimeout)
+	defer cancel()
+	view, ok, err := s.idempStore.GetDecision(opCtx, tenantID, key)
+	if err != nil {
+		s.idempRemoteError.Add(1)
+		return model.DecisionView{}, false
+	}
+	if !ok {
+		return model.DecisionView{}, false
+	}
+	s.recordLocalIdempotent(lKey, view, nowMs)
+	s.idempRemoteHit.Add(1)
+	return view, true
+}
+
+func (s *RiskDecideService) storeIdempotent(ctx context.Context, tenantID, key string, view model.DecisionView, nowMs int64) model.DecisionView {
+	if key == "" {
+		return view
+	}
+	if s.idempStore != nil {
+		s.idempMu.Lock()
+		ttl := time.Duration(s.idempTTLMs) * time.Millisecond
+		s.idempMu.Unlock()
+
+		opCtx, cancel := context.WithTimeout(ctx, s.idempTimeout)
+		winner, won, err := s.idempStore.PutDecisionIfAbsent(opCtx, tenantID, key, view, ttl)
+		cancel()
+		if err != nil {
+			s.idempRemoteError.Add(1)
+		} else if !won && winner.DecisionID != "" {
+			view = winner
+			s.idempRemoteHit.Add(1)
+		}
+	}
+	s.recordLocalIdempotent(localIdempKey(tenantID, key), view, nowMs)
 	return view
 }
 
-func (s *RiskDecideService) cacheIdempotent(key string, view model.DecisionView, nowMs int64) {
-	if key == "" {
-		return
-	}
+func (s *RiskDecideService) lookupLocalIdempotent(localKey string, nowMs int64) (model.DecisionView, bool) {
 	s.idempMu.Lock()
 	defer s.idempMu.Unlock()
-	s.idemp[key] = idempHold{view: view, atMs: nowMs}
+	h, ok := s.idemp[localKey]
+	if !ok {
+		return model.DecisionView{}, false
+	}
+	if nowMs >= h.expiresAtMs {
+		delete(s.idemp, localKey)
+		s.idempEvicted.Add(1)
+		return model.DecisionView{}, false
+	}
+	return h.view, true
+}
+
+func (s *RiskDecideService) recordLocalIdempotent(localKey string, view model.DecisionView, nowMs int64) {
+	s.idempMu.Lock()
+	defer s.idempMu.Unlock()
+
+	maxEntries := s.maxIdempEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxIdempEntries
+	}
+	ttlMs := s.idempTTLMs
+	if ttlMs <= 0 {
+		ttlMs = IdempotencyTTLMs
+	}
+
+	if _, exists := s.idemp[localKey]; !exists && len(s.idemp) >= maxEntries {
+		for k, entry := range s.idemp {
+			if nowMs >= entry.expiresAtMs {
+				delete(s.idemp, k)
+				s.idempEvicted.Add(1)
+			}
+		}
+		if len(s.idemp) >= maxEntries {
+			var oldestKey string
+			var oldestSeq uint64
+			first := true
+			for k, entry := range s.idemp {
+				if first || entry.seq < oldestSeq {
+					oldestKey = k
+					oldestSeq = entry.seq
+					first = false
+				}
+			}
+			if !first {
+				delete(s.idemp, oldestKey)
+				s.idempEvicted.Add(1)
+			}
+		}
+	}
+
+	s.idempSeq++
+	s.idemp[localKey] = idempHold{
+		view:        view,
+		expiresAtMs: nowMs + ttlMs,
+		seq:         s.idempSeq,
+	}
 }
 
 func toWhitelistView(decisionID string, res model.EvaluationResult, degraded bool, evalAt string) model.DecisionView {
