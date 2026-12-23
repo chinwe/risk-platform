@@ -208,3 +208,108 @@ func TestCoordinatorClusterPropagationAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestCoordinatorCrossPodManualClearAndDowngrade(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	syncer := newMemLeaseSyncer()
+
+	coordA := NewCoordinator(CoordinatorConfig{
+		ReplicaID: "pod-a",
+		Syncer:    syncer,
+		LeaseTTL:  10 * time.Second,
+		NowFunc:   nowFn,
+	})
+	coordB := NewCoordinator(CoordinatorConfig{
+		ReplicaID: "pod-b",
+		Syncer:    syncer,
+		LeaseTTL:  10 * time.Second,
+		NowFunc:   nowFn,
+	})
+	ctx := context.Background()
+
+	// Pod A sets manual D2 -> Pod B observes D2.
+	if _, err := coordA.SetManual(ctx, StateD2, 300*time.Second, "ops", "drill"); err != nil {
+		t.Fatalf("SetManual D2 on pod-a: %v", err)
+	}
+	if got := coordB.SyncOnce(ctx); got != StateD2 {
+		t.Fatalf("expected pod-b to observe D2, got %s", got)
+	}
+
+	// Pod B downgrades manual override to D1 -> Pod A reconciles down to D1 without resurrecting D2.
+	if _, err := coordB.SetManual(ctx, StateD1, 300*time.Second, "ops", "step down"); err != nil {
+		t.Fatalf("SetManual D1 on pod-b: %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	if got := coordA.SyncOnce(ctx); got != StateD1 {
+		t.Fatalf("expected pod-a to reconcile to D1 after pod-b downgrade, got %s", got)
+	}
+	if got := coordB.SyncOnce(ctx); got != StateD1 {
+		t.Fatalf("expected pod-b to stay D1, got %s", got)
+	}
+
+	// Pod A clears manual override to NORMAL -> Pod B reconciles to NORMAL and admin:manual stays absent.
+	if _, err := coordA.SetManual(ctx, StateNormal, 0, "ops", "end drill"); err != nil {
+		t.Fatalf("SetManual NORMAL on pod-a: %v", err)
+	}
+	now = now.Add(2 * time.Second)
+	if got := coordB.SyncOnce(ctx); got != StateNormal {
+		t.Fatalf("expected pod-b to reconcile to NORMAL after pod-a clear, got %s", got)
+	}
+	if got := coordA.SyncOnce(ctx); got != StateNormal {
+		t.Fatalf("expected pod-a to stay NORMAL, got %s", got)
+	}
+	if entry, exists := syncer.entries[manualOverrideMember]; exists && entry.level > 0 {
+		t.Fatalf("expected admin:manual cleared in Redis, found %+v", entry)
+	}
+}
+
+type blockingSyncer struct {
+	inner   *memLeaseSyncer
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingSyncer) SyncLease(ctx context.Context, memberID string, state State, ttlMs int64, nowMs int64) (State, error) {
+	if memberID == "pod-a" {
+		b.once.Do(func() {
+			close(b.entered)
+			<-b.release
+		})
+	}
+	return b.inner.SyncLease(ctx, memberID, state, ttlMs, nowMs)
+}
+
+func TestCoordinatorSyncOnceDoesNotClobberConcurrentSetManual(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	bs := &blockingSyncer{
+		inner:   newMemLeaseSyncer(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	coord := NewCoordinator(CoordinatorConfig{
+		ReplicaID: "pod-a",
+		Syncer:    bs,
+		LeaseTTL:  10 * time.Second,
+		NowFunc:   func() time.Time { return now },
+	})
+
+	done := make(chan State, 1)
+	go func() {
+		done <- coord.SyncOnce(context.Background())
+	}()
+
+	<-bs.entered
+	// While SyncOnce is paused in flight, operator sets manual D2 on the same pod.
+	if st, err := coord.SetManual(context.Background(), StateD2, 60*time.Second, "ops", "concurrent"); err != nil || st.EffectiveState != StateD2 {
+		t.Fatalf("SetManual D2 failed: st=%+v err=%v", st, err)
+	}
+	close(bs.release)
+	<-done
+
+	if got := coord.State(); got != StateD2 {
+		t.Fatalf("stale SyncOnce clobbered concurrent SetManual D2: got %s", got)
+	}
+}
+

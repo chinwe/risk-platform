@@ -49,9 +49,13 @@ type Coordinator struct {
 	syncTimeout time.Duration
 	nowFunc     func() time.Time
 
+	manualOpMu sync.Mutex
+
 	mu             sync.Mutex
 	manualState    State
 	manualUntilMs  int64
+	manualSynced   bool
+	manualGen      uint64
 	clusterState   State
 	clusterUntilMs int64
 	clusterSynced  bool
@@ -121,18 +125,24 @@ func (c *Coordinator) SetManual(ctx context.Context, state State, ttl time.Durat
 		}
 	}
 
+	c.manualOpMu.Lock()
+	defer c.manualOpMu.Unlock()
+
 	nowMs := c.nowFunc().UnixMilli()
 	var ttlMs int64
 
 	c.mu.Lock()
+	c.manualGen++
 	if state == StateNormal {
 		c.manualState = StateNormal
 		c.manualUntilMs = 0
+		c.manualSynced = false
 		ttlMs = 0
 	} else {
 		ttlMs = ttl.Milliseconds()
 		c.manualState = state
 		c.manualUntilMs = nowMs + ttlMs
+		c.manualSynced = false
 	}
 	c.mu.Unlock()
 
@@ -148,6 +158,9 @@ func (c *Coordinator) SetManual(ctx context.Context, state State, ttl time.Durat
 		} else {
 			c.syncOK.Add(1)
 			c.mu.Lock()
+			if state != StateNormal {
+				c.manualSynced = true
+			}
 			c.clusterState = clusterState
 			c.clusterUntilMs = nowMs + c.leaseTTL.Milliseconds()
 			c.clusterSynced = true
@@ -166,8 +179,7 @@ func (c *Coordinator) SyncOnce(ctx context.Context) State {
 	local := c.machine.State()
 
 	c.mu.Lock()
-	manual := c.activeManualLocked(nowMs)
-	manualRemainingMs := c.manualUntilMs - nowMs
+	startGen := c.manualGen
 	c.mu.Unlock()
 
 	syncCtx, cancel := context.WithTimeout(ctx, c.syncTimeout)
@@ -182,18 +194,22 @@ func (c *Coordinator) SyncOnce(ctx context.Context) State {
 		return c.State()
 	}
 
-	if manual.Degraded() && manualRemainingMs > 0 && clusterState.Level() < manual.Level() {
-		refreshed, refreshErr := c.syncer.SyncLease(syncCtx, manualOverrideMember, manual, manualRemainingMs, nowMs)
-		if refreshErr == nil {
-			clusterState = refreshed
-		}
-	}
-
 	c.syncOK.Add(1)
 	c.mu.Lock()
-	c.clusterState = clusterState
-	c.clusterUntilMs = nowMs + c.leaseTTL.Milliseconds()
-	c.clusterSynced = true
+	// If a concurrent SetManual ran while SyncLease was in flight, do not overwrite its newer state.
+	if c.manualGen == startGen {
+		manual := c.activeManualLocked(nowMs)
+		// Once a manual override was persisted to Redis, Redis is the cluster source of truth:
+		// a lower clusterState means another replica cleared or downgraded admin:manual.
+		if c.manualSynced && manual.Degraded() && clusterState.Level() < manual.Level() {
+			c.manualState = StateNormal
+			c.manualUntilMs = 0
+			c.manualSynced = false
+		}
+		c.clusterState = clusterState
+		c.clusterUntilMs = nowMs + c.leaseTTL.Milliseconds()
+		c.clusterSynced = true
+	}
 	c.mu.Unlock()
 
 	return c.State()
@@ -251,6 +267,7 @@ func (c *Coordinator) activeManualLocked(nowMs int64) State {
 	if !c.manualState.Degraded() || c.manualUntilMs <= 0 || nowMs >= c.manualUntilMs {
 		c.manualState = StateNormal
 		c.manualUntilMs = 0
+		c.manualSynced = false
 		return StateNormal
 	}
 	return c.manualState
