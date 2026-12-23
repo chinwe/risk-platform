@@ -8,7 +8,7 @@ Formally checks the multi-replica degradation protocol across two replicas, a sh
 
 ## Covered Code & Sync Record
 
-- **Sync commit**: `2de98b85d91d87ac889a2bfa02303f3521428ae9` (`2de98b8`)
+- **Sync commit**: `6adb67b92041b3bbf97c71404d4b29ed2cef35d4` (`6adb67b`)
 - **Covered files & functions**:
   - `internal/degrade/degrade.go`: `State.Level`, `StateFromLevel`, `StrongestState`, `MatrixVerdict`, `StateMachine.OnSignal`, `StateMachine.transition`
   - `internal/degrade/coordinator.go`: `Coordinator.State`, `Coordinator.SetManual`, `Coordinator.SyncOnce`, `Coordinator.activeManualLocked`, `Coordinator.activeClusterLocked`
@@ -33,24 +33,24 @@ If a change touches any of the three files above, run this skill before declarin
 bash .agents/skills/verify-degrade-formal/scripts/check.sh
 ```
 
-2. **Always read TLA+ results with the pstack `/statechart` skill.** Pass it `specs/DegradeCoordinator.tla`, `specs/DegradeCoordinator.cfg`, and `specs/DegradeCoordinator.view.mjs` (writing output to a scratch directory outside git tracking, such as `.verify/formal/statechart`). `/statechart` renders each broken invariant as its shortest counterexample path in plain words, and draws the state transition diagram when all invariants hold.
+2. **Always read TLA+ results with the pstack `/statechart` skill.** Pass it `specs/DegradeCoordinator.tla`, `specs/DegradeCoordinator.cfg`, and `specs/DegradeCoordinator.view.mjs` (writing output to a scratch directory outside git tracking, such as `.verify/formal/statechart`). `/statechart` renders each broken invariant as its shortest counterexample path in plain words, and draws the state transition diagram when all invariants hold within the chart budget.
 
-## Known Open Finding (at sync commit `2de98b8`)
+## Verified Baseline (at sync commit `6adb67b`)
 
-`ManualClearNotResurrected` **currently fails** on both TLC (shortest path: 3 steps across 26,352 reachable states) and the real Go code (`internal/degrade/coordinator.go:185-190`):
-
-1. Operator sends `PUT /admin/v1/degrade {"state":"D2"}` and the load balancer routes it to **podA** (`podA.manualState = D2`, writes `admin:manual` to Redis).
-2. Operator ends the drill with `PUT /admin/v1/degrade {"state":"NORMAL"}` and the load balancer routes it to **podB** (`podB` deletes `admin:manual` from Redis).
-3. **podA**'s background `SyncOnce` runs (`coordinator.go:185-190`), sees its stale local `podA.manualState == D2` exceeds Redis `NORMAL`, and **re-publishes `admin:manual = D2` back into Redis**, dragging **podB** back into `D2`.
-
-Do **not** weaken `ManualClearNotResurrected` or edit `DegradeCoordinator.tla` to hide this failure. Keep it failing until `coordinator.go` fixes cross-pod manual clear semantics (e.g., removing unconditional local re-publish of `admin:manual` or versioning manual overrides with a monotonic epoch/tombstone in Redis).
+All invariants hold with zero violations across **36,984 distinct states** (299,785 states generated) in TLC `v1.7.4` and across all code-level checks in `scripts/verify_code_props.go`:
+- `TypeOK`
+- `LocalDegradeNeverWeakened`
+- `FailClosedUnderDegrade`
+- `ExpiredClusterCacheFallsBackToLocal`
+- `ManualClearNotResurrected` (previously caught a real 3-step cross-pod resurrection bug at `2de98b8`, fixed in `6adb67b` by tracking `manualSynced` + `manualGen` and reconciling stale synced manual overrides against `clusterState`)
+- `NoDeadlock`
 
 ## Bounds, Assumptions & Exclusions
 
 - **Verified bounds**: 2 replicas (`podA`, `podB`), discrete clock `MaxTime = 2`, `LeaseTTL = 1`, `ManualTTL = 2`, 3 degradation levels (`NORMAL`/`D1`/`D2`), atomic single-key Redis Lua lease sync (`RedisDegradeLeaseSyncLua`), transient Redis outage/recovery, and exhaustive `(RiskAction, State)` / `(local, manual, cluster)` code-level checks.
 - **Left out of this model**:
   - `StateMachine` wall-clock millisecond thresholds (`EnterHoldMs`, `RecoverHoldMs`, `D1ToD2Ms`, `D2MaxMillis`) and floating-point `errorRate` rounding — covered by unit tests in `internal/degrade/degrade_test.go`.
-  - Same-pod lock-gap interleaving inside `Coordinator.SetManual` between unlocking `c.mu` (`coordinator.go:137`) and `SyncLease` (`coordinator.go:141`) when two concurrent admin calls race on the same Pod.
+  - Concurrent `SetManual` / `SyncOnce` interleaving on the same Pod — serialized by `manualOpMu` and guarded by `manualGen`, covered by `TestCoordinatorSyncOnceDoesNotClobberConcurrentSetManual`.
   - Clock skew between Kubernetes Pods (assumes roughly synchronized clocks compared to `LeaseTTL`).
   - Downstream `RiskDecideService.Evaluate` pipeline ordering (`Idempotency -> Degrade -> FeatureFetch -> PolicyRouter`).
 

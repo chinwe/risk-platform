@@ -59,6 +59,10 @@ export const step = (action, from, to) => {
         const pod = from.manualState.podA > 0 ? "podA" : "podB";
         return `${pod} background SyncOnce re-publishes stale local manual D2 to Redis`;
       }
+      if (to.manualState.podA < from.manualState.podA || to.manualState.podB < from.manualState.podB) {
+        const pod = to.manualState.podA < from.manualState.podA ? "podA" : "podB";
+        return `${pod} background SyncOnce reconciles cleared manual override to NORMAL`;
+      }
       return "replica background SyncOnce refreshes leases";
     }
     case "LocalEscalateToD2":

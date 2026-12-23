@@ -3,7 +3,7 @@ EXTENDS Naturals, FiniteSets
 
 (*
  * Formal model of the multi-replica distributed degradation coordinator in
- * github.com/chinwe/risk-platform (synced at commit 2de98b85d91d87ac889a2bfa02303f3521428ae9):
+ * github.com/chinwe/risk-platform:
  *   - internal/degrade/degrade.go             (State, StrongestState, MatrixVerdict, StateMachine)
  *   - internal/degrade/coordinator.go         (Coordinator.State, SetManual, SyncOnce, active*Locked)
  *   - internal/adapter/redis/degrade_lease.go (RedisDegradeLeaseSyncLua, DegradeLeaseStore.SyncLease)
@@ -29,6 +29,7 @@ VARIABLES
     localState,         \* [Replicas -> Levels]       (StateMachine.state)
     manualState,        \* [Replicas -> Levels]       (Coordinator.manualState)
     manualUntil,        \* [Replicas -> Nat]          (Coordinator.manualUntilMs)
+    manualSynced,       \* [Replicas -> BOOLEAN]      (Coordinator.manualSynced)
     clusterState,       \* [Replicas -> Levels]       (Coordinator.clusterState)
     clusterUntil,       \* [Replicas -> Nat]          (Coordinator.clusterUntilMs)
     redisLevel,         \* [Members -> Levels]        (risk:degrade:leases level)
@@ -36,25 +37,25 @@ VARIABLES
     redisUp,            \* BOOLEAN                    (Redis reachability)
     adminManualCleared  \* BOOLEAN ghost flag: TRUE after SetManual(NORMAL) synced until next manual degrade
 
-vars == <<now, localState, manualState, manualUntil, clusterState, clusterUntil,
+vars == <<now, localState, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
           redisLevel, redisExpire, redisUp, adminManualCleared>>
 
 Max2(a, b) == IF b > a THEN b ELSE a
 Max3(a, b, c) == Max2(Max2(a, b), c)
 
-\* Coordinator.activeManualLocked (internal/degrade/coordinator.go:250-257)
+\* Coordinator.activeManualLocked (internal/degrade/coordinator.go:266-274)
 ActiveManual(r) ==
     IF manualState[r] = 0 \/ manualUntil[r] <= 0 \/ now >= manualUntil[r]
     THEN 0
     ELSE manualState[r]
 
-\* Coordinator.activeClusterLocked (internal/degrade/coordinator.go:259-264)
+\* Coordinator.activeClusterLocked (internal/degrade/coordinator.go:276-281)
 ActiveCluster(r) ==
     IF clusterState[r] = 0 \/ clusterUntil[r] <= 0 \/ now > clusterUntil[r]
     THEN 0
     ELSE clusterState[r]
 
-\* Coordinator.State (internal/degrade/coordinator.go:96-106)
+\* Coordinator.State (internal/degrade/coordinator.go:100-110)
 EffectiveState(r) ==
     Max3(localState[r], ActiveManual(r), ActiveCluster(r))
 
@@ -92,6 +93,7 @@ Init ==
     /\ localState = [r \in Replicas |-> 0]
     /\ manualState = [r \in Replicas |-> 0]
     /\ manualUntil = [r \in Replicas |-> 0]
+    /\ manualSynced = [r \in Replicas |-> FALSE]
     /\ clusterState = [r \in Replicas |-> 0]
     /\ clusterUntil = [r \in Replicas |-> 0]
     /\ redisLevel = [m \in Members |-> 0]
@@ -103,17 +105,17 @@ Init ==
 LocalEscalateToD2(r) ==
     /\ localState[r] < 2
     /\ localState' = [localState EXCEPT ![r] = 2]
-    /\ UNCHANGED <<now, manualState, manualUntil, clusterState, clusterUntil,
+    /\ UNCHANGED <<now, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
                    redisLevel, redisExpire, redisUp, adminManualCleared>>
 
 \* Local StateMachine.OnSignal recovery after RecoverHoldMs (internal/degrade/degrade.go:190-198)
 LocalRecover(r) ==
     /\ localState[r] > 0
     /\ localState' = [localState EXCEPT ![r] = 0]
-    /\ UNCHANGED <<now, manualState, manualUntil, clusterState, clusterUntil,
+    /\ UNCHANGED <<now, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
                    redisLevel, redisExpire, redisUp, adminManualCleared>>
 
-\* PUT /admin/v1/degrade {state: "D2"} -> Coordinator.SetManual (internal/degrade/coordinator.go:108-159)
+\* PUT /admin/v1/degrade {state: "D2"} -> Coordinator.SetManual (internal/degrade/coordinator.go:112-172)
 AdminSetManualD2(r) ==
     /\ ActiveManual(r) # 2
     /\ manualState' = [manualState EXCEPT ![r] = 2]
@@ -125,17 +127,20 @@ AdminSetManualD2(r) ==
                 maxL  == MaxLeaseLevel(nextL)
             IN  /\ redisLevel' = nextL
                 /\ redisExpire' = nextE
+                /\ manualSynced' = [manualSynced EXCEPT ![r] = TRUE]
                 /\ clusterState' = [clusterState EXCEPT ![r] = maxL]
                 /\ clusterUntil' = [clusterUntil EXCEPT ![r] = now + LeaseTTL]
-       ELSE UNCHANGED <<redisLevel, redisExpire, clusterState, clusterUntil>>
+       ELSE /\ manualSynced' = [manualSynced EXCEPT ![r] = FALSE]
+            /\ UNCHANGED <<redisLevel, redisExpire, clusterState, clusterUntil>>
     /\ UNCHANGED <<now, localState, redisUp>>
 
-\* PUT /admin/v1/degrade {state: "NORMAL"} -> Coordinator.SetManual (internal/degrade/coordinator.go:128-156)
+\* PUT /admin/v1/degrade {state: "NORMAL"} -> Coordinator.SetManual (internal/degrade/coordinator.go:130-169)
 AdminClearManual(r) ==
     /\ \/ ActiveManual(r) > 0
        \/ redisLevel[AdminMember] > 0
     /\ manualState' = [manualState EXCEPT ![r] = 0]
     /\ manualUntil' = [manualUntil EXCEPT ![r] = 0]
+    /\ manualSynced' = [manualSynced EXCEPT ![r] = FALSE]
     /\ IF redisUp
        THEN LET nextL == SyncLeaseNextLevel(redisLevel, redisExpire, AdminMember, 0, 0)
                 nextE == SyncLeaseNextExpire(redisLevel, redisExpire, AdminMember, 0, 0)
@@ -148,51 +153,43 @@ AdminClearManual(r) ==
        ELSE UNCHANGED <<redisLevel, redisExpire, clusterState, clusterUntil, adminManualCleared>>
     /\ UNCHANGED <<now, localState, redisUp>>
 
-\* Background SyncOnce (internal/degrade/coordinator.go:161-200)
+\* Background SyncOnce (internal/degrade/coordinator.go:174-216)
 ReplicaSyncOnce(r) ==
     /\ redisUp
     /\ LET man     == ActiveManual(r)
-           manRem  == IF manualUntil[r] > now THEN manualUntil[r] - now ELSE 0
-           \* coordinator.go:176: SyncLease(replicaID, local, leaseTTL, now)
+           \* coordinator.go:188: SyncLease(replicaID, local, leaseTTL, now)
            l1      == SyncLeaseNextLevel(redisLevel, redisExpire, r, localState[r], LeaseTTL)
            e1      == SyncLeaseNextExpire(redisLevel, redisExpire, r, localState[r], LeaseTTL)
            cs1     == MaxLeaseLevel(l1)
-           \* coordinator.go:185-190: re-publish local manual if clusterState < manual
-           needRepublish == man > 0 /\ manRem > 0 /\ cs1 < man
-           l2      == IF needRepublish
-                      THEN SyncLeaseNextLevel(l1, e1, AdminMember, man, manRem)
-                      ELSE l1
-           e2      == IF needRepublish
-                      THEN SyncLeaseNextExpire(l1, e1, AdminMember, man, manRem)
-                      ELSE e1
-           cs2     == IF needRepublish THEN MaxLeaseLevel(l2) ELSE cs1
-       IN  /\ redisLevel' = l2
-           /\ redisExpire' = e2
-           /\ clusterState' = [clusterState EXCEPT ![r] = cs2]
+           \* coordinator.go:200-208: reconcile stale synced local manualState against clusterState
+           shouldClearManual == (man = 0) \/ (manualSynced[r] /\ man > 0 /\ cs1 < man)
+       IN  /\ redisLevel' = l1
+           /\ redisExpire' = e1
+           /\ clusterState' = [clusterState EXCEPT ![r] = cs1]
            /\ clusterUntil' = [clusterUntil EXCEPT ![r] = now + LeaseTTL]
-           \* activeManualLocked clears expired manualState on read (coordinator.go:250-255)
-           /\ IF man = 0
+           /\ IF shouldClearManual
               THEN /\ manualState' = [manualState EXCEPT ![r] = 0]
                    /\ manualUntil' = [manualUntil EXCEPT ![r] = 0]
-              ELSE UNCHANGED <<manualState, manualUntil>>
+                   /\ manualSynced' = [manualSynced EXCEPT ![r] = FALSE]
+              ELSE UNCHANGED <<manualState, manualUntil, manualSynced>>
     /\ UNCHANGED <<now, localState, redisUp, adminManualCleared>>
 
 RedisOutage ==
     /\ redisUp
     /\ redisUp' = FALSE
-    /\ UNCHANGED <<now, localState, manualState, manualUntil, clusterState, clusterUntil,
+    /\ UNCHANGED <<now, localState, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
                    redisLevel, redisExpire, adminManualCleared>>
 
 RedisRecover ==
     /\ ~redisUp
     /\ redisUp' = TRUE
-    /\ UNCHANGED <<now, localState, manualState, manualUntil, clusterState, clusterUntil,
+    /\ UNCHANGED <<now, localState, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
                    redisLevel, redisExpire, adminManualCleared>>
 
 Tick ==
     /\ now < MaxTime
     /\ now' = now + 1
-    /\ UNCHANGED <<localState, manualState, manualUntil, clusterState, clusterUntil,
+    /\ UNCHANGED <<localState, manualState, manualUntil, manualSynced, clusterState, clusterUntil,
                    redisLevel, redisExpire, redisUp, adminManualCleared>>
 
 Done ==
@@ -218,6 +215,7 @@ TypeOK ==
     /\ now \in 0..MaxTime
     /\ localState \in [Replicas -> Levels]
     /\ manualState \in [Replicas -> Levels]
+    /\ manualSynced \in [Replicas -> BOOLEAN]
     /\ clusterState \in [Replicas -> Levels]
     /\ redisLevel \in [Members -> Levels]
     /\ redisUp \in BOOLEAN

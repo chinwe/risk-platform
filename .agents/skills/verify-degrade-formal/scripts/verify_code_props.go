@@ -157,9 +157,12 @@ func main() {
 		_ = coordB.SyncOnce(ctx)
 		_, _ = coordB.SetManual(ctx, degrade.StateNormal, 0, "ops", "clear")
 		now = now.Add(2 * time.Second)
-		_ = coordA.SyncOnce(ctx)
+		gotA := coordA.SyncOnce(ctx)
 		if entry, exists := syncer.entries["admin:manual"]; exists && entry.level > 0 {
 			fail("ManualClearNotResurrected", fmt.Sprintf("pod-a SyncOnce resurrected admin:manual (level=%d) after pod-b cleared it to NORMAL", entry.level))
+		}
+		if gotA != degrade.StateNormal {
+			fail("ManualClearNotResurrected", fmt.Sprintf("pod-a did not reconcile to NORMAL after pod-b cleared admin:manual: got %s", gotA))
 		}
 	}
 
