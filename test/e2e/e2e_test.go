@@ -1880,12 +1880,14 @@ func TestE2E_VSaaSDeviceNVRRiskClosedLoop(t *testing.T) {
 func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 	redisSrv := startStatefulRESPServer(t)
 
-	adminAddr := reserveLoopbackAddr(t)
-	adminBase := "http://" + adminAddr
+	adminAddrA := reserveLoopbackAddr(t)
+	adminBaseA := "http://" + adminAddrA
+	adminAddrB := reserveLoopbackAddr(t)
+	adminBaseB := "http://" + adminAddrB
 	const adminToken = "e2e-degrade-admin-secret"
 
 	replicaA := startRiskService(t,
-		"-admin-addr="+adminAddr,
+		"-admin-addr="+adminAddrA,
 		"-admin-token="+adminToken,
 		"-redis-addr="+redisSrv.Addr(),
 		"-replica-id=pod-a",
@@ -1893,6 +1895,8 @@ func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 		"-degrade-lease-ttl=2s",
 	)
 	replicaB := startRiskService(t,
+		"-admin-addr="+adminAddrB,
+		"-admin-token="+adminToken,
 		"-redis-addr="+redisSrv.Addr(),
 		"-replica-id=pod-b",
 		"-degrade-sync-interval=100ms",
@@ -1929,11 +1933,11 @@ func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 	}
 
 	client := &http.Client{Timeout: 3 * time.Second}
-	putDegrade := func(body string) struct {
+	putDegrade := func(targetAdminBase, body string) struct {
 		EffectiveState string `json:"effectiveState"`
 	} {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPut, adminBase+"/admin/v1/degrade", strings.NewReader(body))
+		req, err := http.NewRequest(http.MethodPut, targetAdminBase+"/admin/v1/degrade", strings.NewReader(body))
 		if err != nil {
 			t.Fatalf("new PUT /admin/v1/degrade: %v", err)
 		}
@@ -1957,21 +1961,26 @@ func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 		return out
 	}
 
-	// Wait for admin server port to accept connections before calling PUT.
-	adminReadyDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(adminReadyDeadline) {
-		req, _ := http.NewRequest(http.MethodGet, adminBase+"/admin/v1/degrade", nil)
-		req.Header.Set("Authorization", "Bearer "+adminToken)
-		if resp, err := client.Do(req); err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
+	waitAdminReady := func(targetAdminBase string) {
+		t.Helper()
+		adminReadyDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(adminReadyDeadline) {
+			req, _ := http.NewRequest(http.MethodGet, targetAdminBase+"/admin/v1/degrade", nil)
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			if resp, err := client.Do(req); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
 			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
+		t.Fatalf("admin server %s did not become ready", targetAdminBase)
 	}
+	waitAdminReady(adminBaseA)
+	waitAdminReady(adminBaseB)
 
-	d2Out := putDegrade(`{"state":"D2","ttlSec":30,"actor":"e2e","reason":"cluster_drill"}`)
+	d2Out := putDegrade(adminBaseA, `{"state":"D2","ttlSec":30,"actor":"e2e","reason":"cluster_drill"}`)
 	if d2Out.EffectiveState != "D2" {
 		t.Fatalf("expected effectiveState=D2 on replica A, got %+v", d2Out)
 	}
@@ -1991,33 +2000,51 @@ func TestE2E_DistributedDegradeCoordinatorAndAdmin(t *testing.T) {
 		t.Fatal("replica B did not observe D2 fail-closed propagation within deadline")
 	}
 
-	normOut := putDegrade(`{"state":"NORMAL","actor":"e2e","reason":"recover"}`)
+	// Clear manual override on Replica B (cross-pod clear) and verify both Replica A and Replica B recover without resurrecting D2.
+	normOut := putDegrade(adminBaseB, `{"state":"NORMAL","actor":"e2e","reason":"cross_pod_recover"}`)
 	if normOut.EffectiveState != "NORMAL" {
-		t.Fatalf("expected effectiveState=NORMAL on replica A, got %+v", normOut)
+		t.Fatalf("expected effectiveState=NORMAL on replica B, got %+v", normOut)
 	}
 
-	// Poll Replica B until it recovers to PASS (non-degraded).
-	var recovered bool
+	var recoveredA bool
 	deadline = time.Now().Add(5 * time.Second)
 	for i := 0; time.Now().Before(deadline); i++ {
-		res := evalOAuth(replicaB.base, fmt.Sprintf("req-deg-b-norm-%d", i))
+		res := evalOAuth(replicaA.base, fmt.Sprintf("req-deg-a-norm-%d", i))
 		if res.Effect == "PASS" && !res.Degraded {
-			recovered = true
+			recoveredA = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !recovered {
-		t.Fatal("replica B did not recover to NORMAL within deadline")
+	if !recoveredA {
+		t.Fatal("replica A did not reconcile to NORMAL after cross-pod clear on replica B")
+	}
+
+	// Wait across multiple background sync ticks and ensure neither replica resurrects D2.
+	time.Sleep(350 * time.Millisecond)
+	if resA := evalOAuth(replicaA.base, "req-deg-a-steady"); resA.Effect != "PASS" || resA.Degraded {
+		t.Fatalf("replica A resurrected degraded state after cross-pod clear: %+v", resA)
+	}
+	if resB := evalOAuth(replicaB.base, "req-deg-b-steady"); resB.Effect != "PASS" || resB.Degraded {
+		t.Fatalf("replica B resurrected degraded state after cross-pod clear: %+v", resB)
 	}
 
 	metricsA := getMetrics(t, replicaA.base)
 	for _, want := range []string{
 		`risk_degrade_state{state="NORMAL"} 1`,
-		`risk_admin_degrade_change_total{outcome="success"} 2`,
+		`risk_admin_degrade_change_total{outcome="success"} 1`,
 	} {
 		if !strings.Contains(metricsA, want) {
 			t.Fatalf("expected replica A /metrics to contain %q, got:\n%s", want, metricsA)
+		}
+	}
+	metricsB := getMetrics(t, replicaB.base)
+	for _, want := range []string{
+		`risk_degrade_state{state="NORMAL"} 1`,
+		`risk_admin_degrade_change_total{outcome="success"} 1`,
+	} {
+		if !strings.Contains(metricsB, want) {
+			t.Fatalf("expected replica B /metrics to contain %q, got:\n%s", want, metricsB)
 		}
 	}
 }
