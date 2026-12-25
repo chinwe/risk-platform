@@ -102,6 +102,10 @@ if grep -rnE '// *(Phase|Step) [0-9]+' internal/ cmd/ test/ >/dev/null 2>&1; the
   FAIL=1
 fi
 
+if ! bash "${ROOT_DIR}/scripts/doc_check.sh"; then
+  FAIL=1
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
 fi
