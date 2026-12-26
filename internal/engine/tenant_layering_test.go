@@ -157,7 +157,7 @@ func TestTenantLayeringCompileGates(t *testing.T) {
 			t.Fatalf("expected E_COMPLIANCE_FLOOR_OVERRIDE for weakening, got %v", err)
 		}
 
-		for _, status := range []string{"suspended", "deprecated", "draft"} {
+		for _, status := range []string{"suspended", "deprecated", "draft", "shadow"} {
 			disabled := baseGlobalRule("R-DIS-"+status, false, model.EffectReject)
 			disabled.Status = status
 			disabled.Scope = RuleScope{TenantTiers: []model.TenantTier{model.TierEnterprise}}
@@ -427,3 +427,140 @@ func TestBatchReplayPreservesTenantTier(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowOverrideDoesNotSuppressActiveBaselineOrFallback(t *testing.T) {
+	sandbox, err := NewSafeExpressions(StandardJitter())
+	if err != nil {
+		t.Fatalf("NewSafeExpressions: %v", err)
+	}
+	compiler, err := NewRuleCompiler(sandbox)
+	if err != nil {
+		t.Fatalf("NewRuleCompiler: %v", err)
+	}
+
+	t.Run("shadow_override_preserves_active_baseline_and_records_shadow_hit", func(t *testing.T) {
+		base := baseGlobalRule("R-BASE", false, model.EffectReject)
+		base.ShortCircuit = false
+		shadowOvr := baseGlobalRule("R-BASE-SHADOW", false, model.EffectPass)
+		shadowOvr.Status = "shadow"
+		shadowOvr.Tests = nil
+		shadowOvr.Scope = RuleScope{TenantTiers: []model.TenantTier{model.TierProInstaller}}
+		shadowOvr.OverridesRule = "R-BASE"
+
+		rs, err := compiler.CompileAll("v-shadow-1", []RuleSpec{base, shadowOvr})
+		if err != nil {
+			t.Fatalf("CompileAll: %v", err)
+		}
+		eng := NewRuleEngine(rs, sandbox, nil)
+		res := eng.Evaluate(EvalInput{
+			EventType:  "auth.login",
+			Payload:    map[string]any{"result": "fail"},
+			SID:        "sid-shadow-1",
+			TenantID:   "t_pro",
+			TenantTier: model.TierProInstaller,
+			SubjectID:  "u1",
+			Features: map[string]any{
+				"login_fail_accounts_ip24": 20,
+				"did_account_cnt_7d":       10,
+				"asn_type":                 "broadband",
+			},
+			NowMillis: 1700000000000,
+		})
+		if res.Effect != model.EffectReject {
+			t.Fatalf("expected active baseline REJECT preserved, got %s (hits=%+v skips=%+v)", res.Effect, res.Hits, res.Skips)
+		}
+		for _, sk := range res.Skips {
+			if sk.RuleID == "R-BASE" {
+				t.Fatalf("active baseline R-BASE must not be skipped by shadow override, got skip=%+v", sk)
+			}
+		}
+		sawLiveBase := false
+		sawShadowOvr := false
+		for _, h := range res.Hits {
+			if h.RuleID == "R-BASE" && !h.Shadow {
+				sawLiveBase = true
+			}
+			if h.RuleID == "R-BASE-SHADOW" && h.Shadow {
+				sawShadowOvr = true
+			}
+		}
+		if !sawLiveBase || !sawShadowOvr {
+			t.Fatalf("expected both live R-BASE hit and observe-only shadow R-BASE-SHADOW hit, got %+v", res.Hits)
+		}
+	})
+
+	t.Run("shadow_override_preserves_baseline_fallback_challenge", func(t *testing.T) {
+		base := baseGlobalRule("R-FB-BASE", false, model.EffectChallenge)
+		base.OnMissing = "challenge"
+		shadowOvr := baseGlobalRule("R-FB-SHADOW", false, model.EffectPass)
+		shadowOvr.Status = "shadow"
+		shadowOvr.Tests = nil
+		shadowOvr.Scope = RuleScope{TenantTiers: []model.TenantTier{model.TierProInstaller}}
+		shadowOvr.OverridesRule = "R-FB-BASE"
+
+		rs, err := compiler.CompileAll("v-shadow-fb", []RuleSpec{base, shadowOvr})
+		if err != nil {
+			t.Fatalf("CompileAll: %v", err)
+		}
+		eng := NewRuleEngine(rs, sandbox, nil)
+		res := eng.Evaluate(EvalInput{
+			EventType:  "auth.login",
+			Payload:    map[string]any{"result": "fail"},
+			SID:        "sid-shadow-fb",
+			TenantID:   "t_pro",
+			TenantTier: model.TierProInstaller,
+			SubjectID:  "u1",
+			Features:   map[string]any{},
+			NowMillis:  1700000000000,
+		})
+		if res.Effect != model.EffectChallenge {
+			t.Fatalf("expected FallbackChallenge preserved as CHALLENGE, got %s (skips=%+v)", res.Effect, res.Skips)
+		}
+		hasOb := false
+		for _, ob := range res.Obligations {
+			if ob == "feature_fallback_challenge" {
+				hasOb = true
+			}
+		}
+		if !hasOb {
+			t.Fatalf("expected feature_fallback_challenge obligation, got %+v", res.Obligations)
+		}
+	})
+
+	t.Run("tenant_id_shadow_override_does_not_suppress_active_tier_override", func(t *testing.T) {
+		base := baseGlobalRule("R-HIER-BASE", false, model.EffectReject)
+		tierOvr := baseGlobalRule("R-HIER-TIER", false, model.EffectChallenge)
+		tierOvr.Scope = RuleScope{TenantTiers: []model.TenantTier{model.TierProInstaller}}
+		tierOvr.OverridesRule = "R-HIER-BASE"
+
+		tenantShadow := baseGlobalRule("R-HIER-TID-SHADOW", false, model.EffectPass)
+		tenantShadow.Status = "shadow"
+		tenantShadow.Tests = nil
+		tenantShadow.Scope = RuleScope{TenantIDs: []string{"t_vip"}}
+		tenantShadow.OverridesRule = "R-HIER-BASE"
+
+		rs, err := compiler.CompileAll("v-shadow-hier", []RuleSpec{base, tierOvr, tenantShadow})
+		if err != nil {
+			t.Fatalf("CompileAll: %v", err)
+		}
+		eng := NewRuleEngine(rs, sandbox, nil)
+		res := eng.Evaluate(EvalInput{
+			EventType:  "auth.login",
+			Payload:    map[string]any{"result": "fail"},
+			SID:        "sid-shadow-hier",
+			TenantID:   "t_vip",
+			TenantTier: model.TierProInstaller,
+			SubjectID:  "u1",
+			Features: map[string]any{
+				"login_fail_accounts_ip24": 20,
+				"did_account_cnt_7d":       10,
+				"asn_type":                 "broadband",
+			},
+			NowMillis: 1700000000000,
+		})
+		if res.Effect != model.EffectChallenge {
+			t.Fatalf("expected active tier override CHALLENGE preserved over tenant_id shadow override, got %s (hits=%+v skips=%+v)", res.Effect, res.Hits, res.Skips)
+		}
+	})
+}
+

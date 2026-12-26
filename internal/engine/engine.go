@@ -152,7 +152,8 @@ func resolveOverrides(rules []*CompiledRule, eventType string, tier model.Tenant
 		if spec.OverridesRule == "" || spec.When.Event != eventType {
 			continue
 		}
-		if spec.Status == "suspended" || spec.Status == "deprecated" || spec.Status == "draft" {
+		// Shadow rules are observe-only and must never suppress an active baseline or override.
+		if spec.Status == "suspended" || spec.Status == "deprecated" || spec.Status == "draft" || spec.Status == "shadow" {
 			continue
 		}
 		if !spec.Scope.Matches(tier, tenantID) {
@@ -214,7 +215,7 @@ func (e *RuleEngine) evaluateWith(rs *RuleSet, in EvalInput, recordCounters bool
 		if !spec.Scope.Matches(in.TenantTier, in.TenantID) {
 			continue
 		}
-		if spec.OverridesRule != "" && overriddenBy[spec.OverridesRule] != spec.ID {
+		if spec.OverridesRule != "" && spec.Status != "shadow" && overriddenBy[spec.OverridesRule] != spec.ID {
 			continue
 		}
 		if childID, ok := overriddenBy[spec.ID]; ok {

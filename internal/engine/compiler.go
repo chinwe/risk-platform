@@ -165,12 +165,12 @@ func (c *RuleCompiler) CompileAll(version string, specs []RuleSpec) (*RuleSet, e
 		}
 		if target.Spec.ComplianceFloor {
 			weakened := cr.Spec.Decision.Strength() < target.Spec.Decision.Strength()
-			disabled := cr.Spec.Status == "suspended" || cr.Spec.Status == "deprecated" || cr.Spec.Status == "draft"
+			disabled := cr.Spec.Status == "suspended" || cr.Spec.Status == "deprecated" || cr.Spec.Status == "draft" || cr.Spec.Status == "shadow"
 			if weakened || disabled {
 				allProblems = append(allProblems, CompileProblem{
 					Code:   "E_COMPLIANCE_FLOOR_OVERRIDE",
 					RuleID: cr.Spec.ID,
-					Detail: fmt.Sprintf("目标规则 %q 为合规底线规则，禁止降级或停用覆盖", targetID),
+					Detail: fmt.Sprintf("目标规则 %q 为合规底线规则，禁止降级、停用或影子覆盖", targetID),
 				})
 			}
 		}
