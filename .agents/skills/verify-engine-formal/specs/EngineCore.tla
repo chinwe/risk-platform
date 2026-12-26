@@ -3,7 +3,7 @@ EXTENDS Naturals, FiniteSets
 
 (*
  * Formal model of the core risk engine in github.com/chinwe/risk-platform
- * (synced at commit 8281622cb4a1d2cca70cbc8d803b6850b604db2a):
+ * (synced at commit 2d37b27ec366040cfb2773b7b5daef335bd0e30b):
  *   - internal/engine/compiler.go (RuleCompiler.CompileAll, compliance_floor & override gates)
  *   - internal/engine/engine.go   (resolveOverrides, RuleEngine.evaluateWith, fallback & shadow)
  *   - internal/engine/router.go   (PolicyRouter.Evaluate shadow counter isolation & single live eval)
@@ -12,8 +12,9 @@ EXTENDS Naturals, FiniteSets
  *)
 
 Statuses == {"active", "gray", "shadow", "suspended", "draft"}
-DisabledInCompiler == {"suspended", "deprecated", "draft"}
-SkippedInEngine    == {"suspended", "deprecated", "draft"}
+DisabledInCompiler          == {"suspended", "deprecated", "draft", "shadow"}
+SkippedInOverrideResolution == {"suspended", "deprecated", "draft", "shadow"}
+SkippedInEngine             == {"suspended", "deprecated", "draft"}
 MissingModes == {"none", "challenge", "pass"}
 RouterModes  == {"primary_only", "shadow", "canary"}
 Effects      == {0, 1, 2, 3}
@@ -44,13 +45,13 @@ vars == <<phase, baseDecision, baseFloor, ovrStatus, ovrDecision, baseMissing, o
 
 Max2(a, b) == IF b > a THEN b ELSE a
 
-\* compiler.go:166-176: compliance_floor override gate
+\* compiler.go:166-176: compliance_floor override gate rejects weakened, disabled, or shadow overrides
 CompileRejectsFloor(bDec, bFlr, oSt, oDec) ==
     bFlr /\ (oDec < bDec \/ oSt \in DisabledInCompiler)
 
-\* engine.go:148-176: resolveOverrides skips ONLY suspended/deprecated/draft
+\* engine.go:148-176: resolveOverrides skips suspended/deprecated/draft/shadow
 OverrideWins(oSt) ==
-    ~(oSt \in SkippedInEngine)
+    ~(oSt \in SkippedInOverrideResolution)
 
 \* Single-rule evaluation contribution in engine.go:251-335
 RuleLiveEffect(st, dec, miss, matched) ==

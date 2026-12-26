@@ -8,7 +8,7 @@ Formally checks the core rule compiler, multi-tenant override resolution, shadow
 
 ## Covered Code & Sync Record
 
-- **Sync commit**: `8281622cb4a1d2cca70cbc8d803b6850b604db2a` (`8281622`)
+- **Sync commit**: `2d37b27ec366040cfb2773b7b5daef335bd0e30b` (`2d37b27`)
 - **Covered files & functions**:
   - `internal/engine/compiler.go`: `RuleCompiler.CompileAll`, `RuleCompiler.Compile`, `compliance_floor` and `overrides_rule` compile gates
   - `internal/engine/engine.go`: `overrideBeats`, `resolveOverrides`, `RuleEngine.evaluateWith`, missing-feature `FallbackChallenge`/`FallbackPass`, shadow execution
@@ -40,20 +40,17 @@ bash .agents/skills/verify-engine-formal/scripts/check.sh
 
 2. **Always read TLA+ results with the pstack `/statechart` skill.** Pass it `specs/EngineCore.tla`, `specs/EngineCore.cfg`, and `specs/EngineCore.view.mjs` (writing output to a scratch directory outside git tracking, such as `.verify/formal-engine/statechart`). `/statechart` prints the shortest counterexample path for each broken invariant in plain English and renders a Mermaid statechart.
 
-## Current Baseline Findings (at sync commit `8281622`)
+## Verified Baseline (at sync commit `2d37b27`)
 
-At commit `8281622`, `scripts/check.sh` and TLC `v1.7.4` **fail on two real bugs** reproduced directly against `internal/engine`:
-
-1. **`ShadowNeverAltersLiveDecision` fails (2 steps)**:
-   - `resolveOverrides` in `internal/engine/engine.go:155` skips only `suspended`, `deprecated`, and `draft`, omitting `shadow`.
-   - A scoped override with `status: shadow` wins `resolveOverrides`, causes `evaluateWith` (`engine.go:220-226`) to skip the active global baseline with `overridden_by:<shadowID>`, and then executes as shadow (`engine.go:324`) without updating `effect`. An active `CHALLENGE` or `REJECT` baseline (or its `FallbackChallenge` fail-closed path) silently degrades to `PASS`.
-2. **`ComplianceFloorNotWeakened` fails (2 steps)**:
-   - `RuleCompiler.CompileAll` in `internal/engine/compiler.go:168` checks `disabled := status in {suspended, deprecated, draft}`, omitting `shadow`.
-   - A `status: shadow` scoped override with `decision >= target.Decision` passes `CompileAll` against a `compliance_floor: true` baseline, then suppresses the baseline at runtime and returns `PASS`.
-
-All other properties hold across TLC (`FallbackChallengeSemantics`, `ShadowRouterZeroLiveCounterPollution`, `ExactOneLiveEvalPerRequest`, `TypeOK`, `NoDeadlock`) and across the Go code-level verifier (`OverridePrecedenceUnique`, `FallbackChallengeSemantics`, `ShadowRouterZeroLiveCounterPollution`, `CanaryBucketMonotonicity`, `RoutingRevisionMonotonic`, `StableJitterDeterminism`).
-
-Once both `compiler.go:168` and `engine.go:155` treat `shadow` safely, re-run `scripts/check.sh` and `/statechart`, confirm zero violations, and advance `SYNC_COMMIT`.
+All invariants hold with zero violations across **5,233 distinct states** (25,969 states generated) in TLC `v1.7.4` and across all code-level checks in `scripts/verify_engine_props.go`:
+- `TypeOK`
+- `ShadowNeverAltersLiveDecision` (previously caught a real 2-step suppression bug at `8281622` where `resolveOverrides` selected `status: shadow` overrides and skipped active baselines, fixed in `2d37b27`)
+- `ComplianceFloorNotWeakened` (previously caught a real 2-step `compliance_floor` bypass at `8281622` where `CompileAll` and `resolveOverrides` omitted `shadow`, fixed in `2d37b27`)
+- `FallbackChallengeSemantics`
+- `ShadowRouterZeroLiveCounterPollution`
+- `ExactOneLiveEvalPerRequest`
+- `NoDeadlock`
+- Code-level checks: `OverridePrecedenceUnique`, `ComplianceFloorCompileGate`, `FallbackChallengeSemantics`, `ShadowRouterZeroLiveCounterPollution`, `CanaryBucketMonotonicity`, `RoutingRevisionMonotonic`, `StableJitterDeterminism`
 
 ## Bounds, Assumptions & Exclusions
 

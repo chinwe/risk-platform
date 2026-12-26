@@ -5,7 +5,7 @@ SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT_DIR="$(cd "${SKILL_DIR}/../../.." && pwd)"
 cd "$ROOT_DIR"
 
-SYNC_COMMIT="8281622cb4a1d2cca70cbc8d803b6850b604db2a"
+SYNC_COMMIT="2d37b27ec366040cfb2773b7b5daef335bd0e30b"
 TLC_VERSION="1.7.4"
 TLC_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLC_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLC_VERSION}/tla2tools.jar"

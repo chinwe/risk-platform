@@ -122,7 +122,7 @@ func main() {
 					ovr := makeOverrideRule("R-OVR", "R-BASE", oSt, oDec, 90, proScope, "dev_rebind_owner_changed")
 
 					rs, cerr := compiler.CompileAll("v-check", []engine.RuleSpec{base, ovr})
-					isDisabled := oSt == "suspended" || oSt == "deprecated" || oSt == "draft"
+					isDisabled := oSt == "suspended" || oSt == "deprecated" || oSt == "draft" || oSt == "shadow"
 					if bFloor && (oDec.Strength() < bDec.Strength() || isDisabled) {
 						if cerr == nil {
 							failOnce("ComplianceFloorCompileGate", fmt.Sprintf("CompileAll accepted floor=%v base=%s override=%s/%s", bFloor, bDec, oSt, oDec))
